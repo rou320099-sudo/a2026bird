@@ -46,7 +46,15 @@
       "use_bert": true,
       "use_finetune": true,
       "attn_mask": true,
-      "update_epochs": 10
+      "update_epochs": 10,
+      "use_cg_mi_fusion": true,
+      "use_mi_constraint": true,
+      "mi_loss_weight": 0.05,
+      "mi_estimator_dim": 128,
+      "use_token_alignment": true,
+      "token_align_heads": 5,
+      "use_causal_gate_fusion": true,
+      "gate_net_dim": 32
     },
     "datasetParams": {
       "mosi": {

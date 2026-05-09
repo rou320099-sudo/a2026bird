@@ -101,7 +101,7 @@ class DLF():
                     loss_sa_sla = self.MSE(output['s_a'].permute(1, 2, 0), output['s_a_r'])
                     loss_s_sr = loss_sl_slr + loss_sv_slv + loss_sa_sla
 
-                    # ort loss L_o
+                    # ort loss L_o (将被MI损失替代)
                     if self.args.dataset_name == 'mosi':
                         num = 50
                     elif self.args.dataset_name == 'mosei':
@@ -110,7 +110,7 @@ class DLF():
                     cosine_similarity_s_c_l = self.cosine(output['s_l'].reshape(-1, num), output['c_l'].reshape(-1, num), torch.tensor([-1]).cuda())
                     cosine_similarity_s_c_v = self.cosine(output['s_v'].reshape(-1, num), output['c_v'].reshape(-1, num), torch.tensor([-1]).cuda())
                     cosine_similarity_s_c_a = self.cosine(output['s_a'].reshape(-1, num), output['c_a'].reshape(-1, num), torch.tensor([-1]).cuda())
-                    
+
                     loss_ort = cosine_similarity_s_c_l + cosine_similarity_s_c_v + cosine_similarity_s_c_a
 
                     # triplet margin loss L_m
@@ -127,8 +127,21 @@ class DLF():
                     ids = torch.cat(ids, dim=0)
                     loss_sim = self.sim_loss(ids, feats)
 
-                    #overall loss L_DLF
-                    combined_loss = loss_task + (loss_s_sr + loss_recon + (loss_sim+loss_ort) * 0.1) * 0.1   
+                    # ========== CG-MI-Fusion: MI损失替代正交损失 ==========
+                    mi_loss = output.get('mi_loss', 0)
+                    mi_loss_weight = getattr(self.args, 'mi_loss_weight', 0.05)
+
+                    # 判断是否使用CG-MI-Fusion
+                    use_cg_mi_fusion = getattr(self.args, 'use_cg_mi_fusion', False)
+                    if use_cg_mi_fusion and isinstance(mi_loss, torch.Tensor):
+                        # 使用MI损失替代正交损失
+                        disentangle_loss = mi_loss_weight * mi_loss
+                    else:
+                        # 回退到原正交损失
+                        disentangle_loss = loss_ort * 0.1
+
+                    #overall loss L_DLF (精简版)
+                    combined_loss = loss_task + (loss_s_sr + loss_recon + loss_sim * 0.1 + disentangle_loss) * 0.1   
                 
                     combined_loss.backward()
 

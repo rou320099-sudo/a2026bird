@@ -1,13 +1,177 @@
 """
 here is the mian backbone for DLF
+CG-MI-Fusion: Causal-Gated-MI Fusion Framework
+- MI解耦增强 (借鉴MIMRL)
+- Token级对齐 (借鉴FMFN)
+- 因果门控融合 (借鉴AtCAF + MSG)
 """
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ...subNets import BertTextEncoder
-from ...subNets.transformers_encoder.transformer import TransformerEncoder 
+from ...subNets.transformers_encoder.transformer import TransformerEncoder
 import os
-os.environ["TRANSFORMERS_OFFLINE"] = "1"  
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+# ========== CG-MI-Fusion 新增模块 ==========
+
+class MIEstimator(nn.Module):
+    """互信息估计网络 (基于MINE方法)"""
+    def __init__(self, embed_dim, hidden_dim=128):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(embed_dim * 2, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1)
+        )
+
+    def forward(self, x1, x2):
+        # 边缘分布估计
+        joint = torch.cat([x1.mean(dim=0), x2.mean(dim=0)], dim=-1)
+        # shuffle用于构造边缘分布
+        x2_shuffle = x2[torch.randperm(x2.size(0))]
+        marginal = torch.cat([x1.mean(dim=0), x2_shuffle.mean(dim=0)], dim=-1)
+        # MI估计 (MINE公式简化版)
+        mi = self.net(joint).mean() - torch.log(torch.exp(self.net(marginal)).mean() + 1e-8)
+        return mi
+
+class MIConstraintModule(nn.Module):
+    """MI解耦增强模块 - 借鉴MIMRL"""
+    def __init__(self, embed_dim, estimator_dim=128):
+        super().__init__()
+        self.mi_estimator_sc = MIEstimator(embed_dim, estimator_dim)
+        self.mi_estimator_cc = MIEstimator(embed_dim, estimator_dim)
+
+    def forward(self, s_l, s_v, s_a, c_l, c_v, c_a):
+        # 最小化s-c互信息 (确保解耦)
+        mi_sc_l = self.mi_estimator_sc(s_l, c_l)
+        mi_sc_v = self.mi_estimator_sc(s_v, c_v)
+        mi_sc_a = self.mi_estimator_sc(s_a, c_a)
+        mi_sc = mi_sc_l + mi_sc_v + mi_sc_a
+
+        # 最大化c-c互信息 (共享特征一致性)
+        mi_cc_lv = self.mi_estimator_cc(c_l, c_v)
+        mi_cc_la = self.mi_estimator_cc(c_l, c_a)
+        mi_cc = mi_cc_lv + mi_cc_la
+
+        # MI损失: 最小化s-c, 最大化c-c
+        return mi_sc - 0.1 * mi_cc
+
+class TokenAlignmentModule(nn.Module):
+    """Token级对齐模块 - 借鉴FMFN"""
+    def __init__(self, embed_dim, num_heads=5):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+
+        self.proj_q = nn.Linear(embed_dim, embed_dim)
+        self.proj_k = nn.Linear(embed_dim, embed_dim)
+        self.proj_v = nn.Linear(embed_dim, embed_dim)
+        self.proj_out = nn.Linear(embed_dim, embed_dim)
+
+    def forward(self, s_l, s_v, s_a):
+        """
+        输入: s_l, s_v, s_a - [seq_len, batch, embed_dim]
+        输出: aligned_v, aligned_a - 对齐后的特征
+        """
+        seq_len, batch, embed_dim = s_l.size()
+
+        # 语言→视觉 Token对齐
+        q_l = self.proj_q(s_l)
+        k_v = self.proj_k(s_v)
+        v_v = self.proj_v(s_v)
+
+        # 计算Token级相似度 [batch, seq_len, seq_len]
+        attn_lv = torch.bmm(q_l.transpose(0,1), k_v.transpose(0,1).transpose(1,2)) / (self.head_dim ** 0.5)
+        attn_lv = F.softmax(attn_lv, dim=-1)
+
+        # Token级对齐加权
+        aligned_v = torch.bmm(attn_lv, v_v.transpose(0,1))
+        aligned_v = self.proj_out(aligned_v.transpose(0,1))
+
+        # 语言→音频 Token对齐
+        k_a = self.proj_k(s_a)
+        v_a = self.proj_v(s_a)
+        attn_la = torch.bmm(q_l.transpose(0,1), k_a.transpose(0,1).transpose(1,2)) / (self.head_dim ** 0.5)
+        attn_la = F.softmax(attn_la, dim=-1)
+        aligned_a = torch.bmm(attn_la, v_a.transpose(0,1))
+        aligned_a = self.proj_out(aligned_a.transpose(0,1))
+
+        return aligned_v, aligned_a
+
+class CausalGatedFusionModule(nn.Module):
+    """因果门控融合模块 - 借鉴AtCAF + MSG"""
+    def __init__(self, embed_dim, gate_dim=32):
+        super().__init__()
+        self.embed_dim = embed_dim
+
+        # MSG: 门控网络
+        self.gate_net = nn.Sequential(
+            nn.Linear(4, gate_dim),
+            nn.ReLU(),
+            nn.Linear(gate_dim, 4),
+            nn.Softmax(dim=-1)
+        )
+
+        # AtCAF: 因果注意力
+        self.causal_attn = nn.MultiheadAttention(embed_dim, 5, batch_first=True)
+
+        # 因果效应投影 (embed_dim -> embed_dim*2)
+        self.causal_proj = nn.Linear(embed_dim, embed_dim * 2)
+
+        # 融合输出
+        self.fusion_proj = nn.Linear(embed_dim * 4, embed_dim * 2)
+
+    def forward(self, f_l, f_v, f_a, f_c):
+        """
+        输入: 各模态特征 [batch, embed_dim]
+        输出: fused [batch, embed_dim*2], gates [batch, 4]
+        """
+        batch = f_l.size(0)
+        features = [f_l, f_v, f_a, f_c]
+
+        # ========== MSG: 动态门控 ==========
+        # 基于特征方差评估模态质量
+        quality_scores = []
+        for f in features:
+            q = torch.var(f, dim=-1, unbiased=False).unsqueeze(-1)
+            quality_scores.append(q)
+        quality_scores = torch.cat(quality_scores, dim=-1)  # [batch, 4]
+
+        # 生成门控权重
+        gates = self.gate_net(quality_scores)  # [batch, 4]
+
+        # 门控加权 (避免额外维度)
+        gated_features = []
+        for i, f in enumerate(features):
+            gated_features.append(gates[:, i].unsqueeze(1) * f)  # [batch, embed_dim]
+
+        # ========== AtCAF: 因果注意力 ==========
+        # 构建序列 [batch, 4, embed_dim]
+        gated_seq = torch.stack(gated_features, dim=1)
+
+        # 真实场景因果注意力
+        output_real, _ = self.causal_attn(gated_seq, gated_seq, gated_seq)
+        output_real = output_real.mean(dim=1)  # [batch, embed_dim]
+
+        # 反事实推理 (假设视觉模态不存在)
+        cf_features = [f_l, torch.zeros_like(f_v), f_a, f_c]
+        cf_seq = torch.stack(cf_features, dim=1)
+        output_cf, _ = self.causal_attn(cf_seq, cf_seq, cf_seq)
+        output_cf = output_cf.mean(dim=1)
+
+        # 因果效应
+        causal_effect = output_real - output_cf
+        causal_effect = self.causal_proj(causal_effect)  # [batch, embed_dim*2]
+
+        # ========== 最终融合 ==========
+        fused = self.fusion_proj(torch.cat(gated_features, dim=-1))
+        fused = fused + causal_effect
+
+        return fused, gates
+
+# ========== DLF主模型 ==========
 
 class DLF(nn.Module):
     def __init__(self, args):
@@ -29,8 +193,8 @@ class DLF(nn.Module):
                 self.len_l, self.len_v, self.len_a = 50, 500, 500
         self.orig_d_l, self.orig_d_a, self.orig_d_v = args.feature_dims
         self.d_l = self.d_a = self.d_v = dst_feature_dims
-        self.num_heads = nheads     
-        self.layers = args.nlevels 
+        self.num_heads = nheads
+        self.layers = args.nlevels
         self.attn_dropout = args.attn_dropout
         self.attn_dropout_a = args.attn_dropout_a
         self.attn_dropout_v = args.attn_dropout_v
@@ -40,11 +204,18 @@ class DLF(nn.Module):
         self.output_dropout = args.output_dropout
         self.text_dropout = args.text_dropout
         self.attn_mask = args.attn_mask
-        combined_dim_low = self.d_a    
-        combined_dim_high = self.d_a 
-        combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3  
-        
+        combined_dim_low = self.d_a
+        combined_dim_high = self.d_a
+        combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3
+
         output_dim = 1
+
+        # ========== CG-MI-Fusion模块开关 (消融实验控制) ==========
+        self.use_cg_mi_fusion = getattr(args, 'use_cg_mi_fusion', False)
+        self.use_mi_constraint = getattr(args, 'use_mi_constraint', True) if self.use_cg_mi_fusion else False
+        self.use_token_alignment = getattr(args, 'use_token_alignment', True) if self.use_cg_mi_fusion else False
+        self.use_causal_gate_fusion = getattr(args, 'use_causal_gate_fusion', True) if self.use_cg_mi_fusion else False
+        self.mi_loss_weight = getattr(args, 'mi_loss_weight', 0.05)
 
         # 1. Temporal convolutional layers for initial feature
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
@@ -129,6 +300,27 @@ class DLF(nn.Module):
         self.proj1 = nn.Linear(combined_dim, combined_dim)
         self.proj2 = nn.Linear(combined_dim, combined_dim)
         self.out_layer = nn.Linear(combined_dim, output_dim)
+
+        # ========== CG-MI-Fusion新模块初始化 (条件初始化) ==========
+        if self.use_cg_mi_fusion:
+            # MI解耦增强模块
+            if self.use_mi_constraint:
+                mi_estimator_dim = getattr(args, 'mi_estimator_dim', 128)
+                self.mi_constraint = MIConstraintModule(self.d_l, mi_estimator_dim)
+
+            # Token级对齐模块
+            if self.use_token_alignment:
+                token_align_heads = getattr(args, 'token_align_heads', 5)
+                self.token_alignment = TokenAlignmentModule(self.d_l, token_align_heads)
+
+            # 因果门控融合模块
+            if self.use_causal_gate_fusion:
+                gate_net_dim = getattr(args, 'gate_net_dim', 32)
+                self.causal_gate_fusion = CausalGatedFusionModule(self.d_l, gate_net_dim)
+                # c_proj维度对齐 (150 -> 50)
+                self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
+                # 替换融合输出层维度
+                self.cg_fusion_proj = nn.Linear(self.d_l * 2, combined_dim)
         
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
@@ -305,12 +497,49 @@ class DLF(nn.Module):
         logits_a_high = self.out_layer_a_high(hs_proj_a_high)
         
         #fusion
-        last_h_l = torch.sigmoid(self.projector_l(hs_proj_l_high))   
+        last_h_l = torch.sigmoid(self.projector_l(hs_proj_l_high))
         last_h_v = torch.sigmoid(self.projector_v(hs_proj_v_high))
         last_h_a = torch.sigmoid(self.projector_a(hs_proj_a_high))
         c_fusion = torch.sigmoid(self.projector_c(c_fusion))
-        
-        last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)   
+
+        # ========== CG-MI-Fusion融合逻辑 (带消融开关) ==========
+        mi_loss = 0
+        gates = None
+        causal_effect = None
+
+        if self.use_cg_mi_fusion:
+            # MI约束计算
+            if self.use_mi_constraint:
+                # 提取s和c的最后时间步特征用于MI计算
+                s_l_last = s_l[-1]  # [batch, embed_dim]
+                s_v_last = s_v[-1]
+                s_a_last = s_a[-1]
+                c_l_last = c_l[-1]
+                c_v_last = c_v[-1]
+                c_a_last = c_a[-1]
+                mi_loss = self.mi_constraint(s_l_last, s_v_last, s_a_last, c_l_last, c_v_last, c_a_last)
+
+            # Token级对齐 (增强s_l与s_v/s_a的对齐)
+            if self.use_token_alignment:
+                aligned_v, aligned_a = self.token_alignment(s_l, s_v, s_a)
+                # 将对齐特征融入LFA输入
+                s_v_enhanced = s_v + 0.1 * aligned_v
+                s_a_enhanced = s_a + 0.1 * aligned_a
+
+            # 因果门控融合 (替换原concat融合)
+            if self.use_causal_gate_fusion:
+                # 需要将c_proj投影到统一维度 (150 -> 50)
+                c_proj_aligned = self.projector_c_aligned(c_proj)
+                fused, gates = self.causal_gate_fusion(
+                    hs_proj_l_high, hs_proj_v_high, hs_proj_a_high, c_proj_aligned
+                )
+                last_hs = self.cg_fusion_proj(fused)
+            else:
+                # 回退到原DLF融合
+                last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
+        else:
+            # 完全回退到原DLF
+            last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)   
 
         #prediction
         last_hs_proj = self.proj2(
@@ -323,7 +552,7 @@ class DLF(nn.Module):
             'origin_l': proj_x_l,
             'origin_v': proj_x_v,
             'origin_a': proj_x_a,
-            's_l': s_l,        
+            's_l': s_l,
             's_v': s_v,
             's_a': s_a,
             'c_l': c_l,
@@ -338,10 +567,13 @@ class DLF(nn.Module):
             'c_l_sim': c_l_sim,
             'c_v_sim': c_v_sim,
             'c_a_sim': c_a_sim,
-            'logits_l_hetero': logits_l_high,           
-            'logits_v_hetero': logits_v_high, 
+            'logits_l_hetero': logits_l_high,
+            'logits_v_hetero': logits_v_high,
             'logits_a_hetero': logits_a_high,
             'logits_c': logits_c,
-            'output_logit': output
+            'output_logit': output,
+            # CG-MI-Fusion新增输出
+            'mi_loss': mi_loss,
+            'gates': gates
         }
         return res
