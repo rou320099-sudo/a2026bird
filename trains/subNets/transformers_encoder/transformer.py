@@ -126,8 +126,9 @@ class TransformerEncoderLayer(nn.Module):
         self.res_dropout = res_dropout
         self.normalize_before = True    #true means using tensor2tensor approach
 
-        self.fc1 = Linear(self.embed_dim, 4*self.embed_dim)   # The "Add & Norm" part in the paper
-        self.fc2 = Linear(4*self.embed_dim, self.embed_dim)
+        # Optimized: reduced FFN expansion ratio from 4x to 2x for memory efficiency
+        self.fc1 = Linear(self.embed_dim, 2*self.embed_dim)
+        self.fc2 = Linear(2*self.embed_dim, self.embed_dim)
         self.layer_norms = nn.ModuleList([LayerNorm(self.embed_dim) for _ in range(2)])  #Define two layer_norms layers
 
     def forward(self, x, x_k=None, x_v=None):                                     #Two Transformer layers 
@@ -156,7 +157,7 @@ class TransformerEncoderLayer(nn.Module):
 
         residual = x
         x = self.maybe_layer_norm(1, x, before=True)
-        x = F.relu(self.fc1(x))
+        x = F.gelu(self.fc1(x))  # Optimized: GELU activation for better gradient flow
         x = F.dropout(x, p=self.relu_dropout, training=self.training)
         x = self.fc2(x)
         x = F.dropout(x, p=self.res_dropout, training=self.training)
