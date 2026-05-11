@@ -12,6 +12,32 @@ DLF 框架通过解耦（Disentanglement）、增强（Enhancement）、融合�
 - PyTorch 1.13.0 + CUDA 11.7
 - transformers 4.33.1 (用于 BERT 文本编码)
 
+## 运行环境配置
+
+### Conda 虚拟环境
+项目使用 conda 虚拟环境 `DLF`，运行命令时需指定环境：
+
+```bash
+# 在终端中运行训练/测试
+conda run -n DLF python train.py
+conda run -n DLF python test.py
+
+# 快速测试模型初始化
+conda run -n DLF python test_quick.py
+```
+
+### 常见问题：HuggingFace 网络超时
+如果训练卡住不动，通常是 BERT 模型加载时 HuggingFace 网络连接超时导致。
+
+**解决方案**：
+1. 设置离线模式（代码中已设置 `TRANSFORMERS_OFFLINE=1`）
+2. 确保 BERT 模型已缓存到本地：
+   ```bash
+   # 检查缓存目录
+   conda run -n DLF python -c "from transformers import BertModel; BertModel.from_pretrained('bert-base-uncased')"
+   ```
+3. 如果首次运行需要下载，请确保网络畅通或使用镜像源
+
 ## 项目结构
 
 ```

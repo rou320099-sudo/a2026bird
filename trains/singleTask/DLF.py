@@ -30,12 +30,64 @@ class DLF():
         self.MSE = MSE()
         self.sim_loss = HingeLoss()
 
+    def _build_optimizer(self, model):
+        """构建差分学习率优化器：BERT低学习率+部分冻结，其余正常学习率"""
+        # BERT差分学习率
+        bert_lr = getattr(self.args, 'bert_learning_rate', 2e-5)
+        base_lr = self.args.learning_rate
+        freeze_bert_layers = getattr(self.args, 'freeze_bert_layers', 8)
+        weight_decay = getattr(self.args, 'weight_decay', 0.01)
+
+        bert_params = []
+        non_bert_params = []
+        bert_frozen_count = 0
+
+        if hasattr(model, 'text_model') and hasattr(model.text_model, 'model'):
+            bert_model = model.text_model.model
+            # 冻结BERT前N层
+            if freeze_bert_layers > 0:
+                for i, layer in enumerate(bert_model.encoder.layer):
+                    if i < freeze_bert_layers:
+                        for param in layer.parameters():
+                            param.requires_grad = False
+                        bert_frozen_count += 1
+                # 冻结embedding层
+                for param in bert_model.embeddings.parameters():
+                    param.requires_grad = False
+                logger.info(f"冻结BERT前{bert_frozen_count}层 + embeddings")
+
+            # 分组BERT参数和非BERT参数
+            for name, param in model.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if 'text_model' in name:
+                    bert_params.append(param)
+                else:
+                    non_bert_params.append(param)
+        else:
+            non_bert_params = list(filter(lambda p: p.requires_grad, model.parameters()))
+
+        param_groups = [
+            {'params': non_bert_params, 'lr': base_lr, 'weight_decay': weight_decay},
+        ]
+        if bert_params:
+            param_groups.append({'params': bert_params, 'lr': bert_lr, 'weight_decay': 0.01})
+
+        optimizer = optim.Adam(param_groups)
+        logger.info(f"优化器: 非BERT参数lr={base_lr}, BERT参数lr={bert_lr}, "
+                    f"冻结BERT层={bert_frozen_count}, 非BERT参数数={len(non_bert_params)}, BERT参数数={len(bert_params)}")
+        return optimizer
+
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
-        params = model[0].parameters() 
+        net = []
+        net_DLF = model[0]
+        net.append(net_DLF)    
+        model = net
 
-        optimizer = optim.Adam(params, lr=self.args.learning_rate)
+        # 使用差分学习率优化器
+        optimizer = self._build_optimizer(model[0])
         scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, verbose=True, patience=self.args.patience)
 
         epochs, best_epoch = 0, 0
@@ -47,11 +99,8 @@ class DLF():
             }
         min_or_max = 'min' if self.args.KeyEval in ['Loss'] else 'max'
         best_valid = 1e8 if min_or_max == 'min' else 0
-
-        net = []
-        net_DLF = model[0]
-        net.append(net_DLF)    
-        model = net
+        # 早停最小改善阈值：改善幅度小于此值不算有效，防止微幅波动刷新计数器
+        min_delta = getattr(self.args, 'early_stop_min_delta', 1e-4)
         
         while True:
             epochs += 1
@@ -61,6 +110,8 @@ class DLF():
               
 
             train_loss = 0.0
+            mi_loss_sum = 0.0
+            mi_loss_count = 0
             left_epochs = self.args.update_epochs
             with tqdm(dataloader['train']) as td:
                 for batch_data in td:
@@ -86,8 +137,8 @@ class DLF():
                     loss_task_a_hetero = self.criterion(output['logits_a_hetero'], labels)
                     loss_task_c = self.criterion(output['logits_c'], labels)
                     
-                    # total MSA loss L_msa
-                    loss_task = 1* (1 * loss_task_all + 1*loss_task_c  + 3 * loss_task_l_hetero + 1*loss_task_v_hetero + 1*loss_task_a_hetero)
+                    # total MSA loss L_msa (重平衡：语言权重3x→1x)
+                    loss_task = 1* (1 * loss_task_all + 1*loss_task_c  + 1 * loss_task_l_hetero + 1*loss_task_v_hetero + 1*loss_task_a_hetero)
                     
                     # reconstruction loss L_r
                     loss_recon_l = self.MSE(output['recon_l'], output['origin_l'])
@@ -107,9 +158,9 @@ class DLF():
                     elif self.args.dataset_name == 'mosei':
                         num = 10
 
-                    cosine_similarity_s_c_l = self.cosine(output['s_l'].reshape(-1, num), output['c_l'].reshape(-1, num), torch.tensor([-1]).cuda())
-                    cosine_similarity_s_c_v = self.cosine(output['s_v'].reshape(-1, num), output['c_v'].reshape(-1, num), torch.tensor([-1]).cuda())
-                    cosine_similarity_s_c_a = self.cosine(output['s_a'].reshape(-1, num), output['c_a'].reshape(-1, num), torch.tensor([-1]).cuda())
+                    cosine_similarity_s_c_l = self.cosine(output['s_l'].reshape(-1, num), output['c_l'].reshape(-1, num), torch.tensor([-1], device=self.args.device))
+                    cosine_similarity_s_c_v = self.cosine(output['s_v'].reshape(-1, num), output['c_v'].reshape(-1, num), torch.tensor([-1], device=self.args.device))
+                    cosine_similarity_s_c_a = self.cosine(output['s_a'].reshape(-1, num), output['c_a'].reshape(-1, num), torch.tensor([-1], device=self.args.device))
 
                     loss_ort = cosine_similarity_s_c_l + cosine_similarity_s_c_v + cosine_similarity_s_c_a
 
@@ -129,19 +180,22 @@ class DLF():
 
                     # ========== CG-MI-Fusion: MI损失替代正交损失 ==========
                     mi_loss = output.get('mi_loss', 0)
-                    mi_loss_weight = getattr(self.args, 'mi_loss_weight', 0.05)
+                    mi_loss_weight = getattr(self.args, 'mi_loss_weight', 0.2)
 
                     # 判断是否使用CG-MI-Fusion
                     use_cg_mi_fusion = getattr(self.args, 'use_cg_mi_fusion', False)
                     if use_cg_mi_fusion and isinstance(mi_loss, torch.Tensor):
                         # 使用MI损失替代正交损失
                         disentangle_loss = mi_loss_weight * mi_loss
+                        mi_loss_sum += mi_loss.item()
+                        mi_loss_count += 1
                     else:
                         # 回退到原正交损失
                         disentangle_loss = loss_ort * 0.1
+                        mi_loss = 0  # 标记未使用MI
 
-                    #overall loss L_DLF (精简版)
-                    combined_loss = loss_task + (loss_s_sr + loss_recon + loss_sim * 0.1 + disentangle_loss) * 0.1   
+                    #overall loss L_DLF (辅助损失0.15→0.2，平衡主任务与正则化)
+                    combined_loss = loss_task + (loss_s_sr + loss_recon + loss_sim * 0.1 + disentangle_loss) * 0.2   
                 
                     combined_loss.backward()
 
@@ -167,10 +221,13 @@ class DLF():
             train_loss = train_loss / len(dataloader['train'])
             pred, true = torch.cat(y_pred), torch.cat(y_true)
             train_results = self.metrics(pred, true)
+            # 计算本epoch平均MI损失（用于监控是否出现负值崩溃）
+            mi_loss_avg = mi_loss_sum / mi_loss_count if mi_loss_count > 0 else 0.0
             logger.info(
                 f">> Epoch: {epochs} "
                 f"TRAIN -({self.args.model_name}) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
                 f">> total_loss: {round(train_loss, 4)} "
+                f"mi_loss: {round(mi_loss_avg, 4)} "
                 f"{dict_to_str(train_results)}"
             )
             # validation
@@ -181,7 +238,7 @@ class DLF():
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_' + str(epochs) + '.pth')
             # save best model
-            isBetter = cur_valid <= (best_valid - 1e-6) if min_or_max == 'min' else cur_valid >= (best_valid + 1e-6)
+            isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
                 # save model
