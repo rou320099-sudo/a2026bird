@@ -1,9 +1,10 @@
 import logging
+import math
 import numpy as np
 import torch
 import torch.nn as nn
 from torch import optim
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import ReduceLROnPlateau, CosineAnnealingWarmRestarts, LambdaLR
 from tqdm import tqdm
 from ..utils import MetricsTop, dict_to_str
 from .HingeLoss import HingeLoss
@@ -21,10 +22,28 @@ class MSE(nn.Module):
         mse = torch.sum(diffs.pow(2)) / n
         return mse
 
+class LabelSmoothingL1Loss(nn.Module):
+    """L1 Loss with Label Smoothing for regression tasks.
+    防止模型对训练标签过度自信，缓解过拟合。
+    对MOSI(1284样本)效果显著，对MOSEI(16326样本)可选。
+    """
+    def __init__(self, smoothing=0.1):
+        super().__init__()
+        self.smoothing = smoothing
+
+    def forward(self, pred, target):
+        # 标签平滑：target向0收缩smoothing比例
+        # MOSI标签范围[-3,3]，向0收缩=减小绝对值，防止模型追求极端预测
+        if self.smoothing > 0 and self.training:
+            target = target * (1.0 - self.smoothing)
+        return nn.functional.l1_loss(pred, target)
+
 class DLF():
     def __init__(self, args):
         self.args = args
-        self.criterion = nn.L1Loss()           
+        # Label Smoothing: MOSI(小数据集)用0.1，MOSEI(大数据集)用0.05
+        label_smoothing = 0.1 if args.dataset_name == 'mosi' else 0.05
+        self.criterion = LabelSmoothingL1Loss(smoothing=label_smoothing)           
         self.cosine = nn.CosineEmbeddingLoss()
         self.metrics = MetricsTop(args.train_mode).getMetics(args.dataset_name)
         self.MSE = MSE()
@@ -78,6 +97,32 @@ class DLF():
                     f"冻结BERT层={bert_frozen_count}, 非BERT参数数={len(non_bert_params)}, BERT参数数={len(bert_params)}")
         return optimizer
 
+    def _build_scheduler(self, optimizer, dataloader, warmup_epochs=3, total_epochs=50):
+        """构建Warmup+CosineDecay调度器，替代ReduceLROnPlateau
+        
+        优势：
+        1. Warmup阶段防止初期大梯度破坏预训练权重
+        2. CosineDecay平滑降低学习率，比Plateau更可预测
+        3. 周期性重启(WarmRestarts)帮助跳出局部最优
+        
+        对MOSEI(大数据集)：warmup 2 epochs足够
+        对MOSI(小数据集)：warmup 3 epochs更稳妥
+        """
+        warmup_epochs = 2 if self.args.dataset_name == 'mosei' else 3
+        
+        def warmup_cosine_decay(epoch):
+            if epoch < warmup_epochs:
+                # 线性warmup: 0.1 -> 1.0
+                return 0.1 + 0.9 * epoch / warmup_epochs
+            else:
+                # 余弦衰减到0.01
+                progress = (epoch - warmup_epochs) / max(1, total_epochs - warmup_epochs)
+                return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
+        
+        scheduler = LambdaLR(optimizer, lr_lambda=warmup_cosine_decay)
+        logger.info(f"调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
+        return scheduler
+
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
@@ -88,7 +133,10 @@ class DLF():
 
         # 使用差分学习率优化器
         optimizer = self._build_optimizer(model[0])
-        scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, verbose=True, patience=self.args.patience)
+        # Warmup+CosineDecay替代ReduceLROnPlateau
+        # 估算最大epoch数(早停前的理论上限)
+        max_epochs = self.args.early_stop * 6  # 保守估计
+        scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
 
         epochs, best_epoch = 0, 0
         if return_epoch_results:
@@ -234,7 +282,7 @@ class DLF():
             val_results = self.do_test(model[0], dataloader['valid'], mode="VAL")
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
             cur_valid = val_results[self.args.KeyEval]
-            scheduler.step(val_results['Loss'])
+            scheduler.step()  # Warmup+CosineDecay: 基于epoch调整，不需要传val_loss
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_' + str(epochs) + '.pth')
             # save best model

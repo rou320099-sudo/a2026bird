@@ -64,12 +64,12 @@ class MIConstraintModule(nn.Module):
         mi_sc = self.mi_sc_l(s_l, c_l) + self.mi_sc_v(s_v, c_v) + self.mi_sc_a(s_a, c_a)
         # 最大化c-c互信息 (共享特征一致性)
         mi_cc = self.mi_cc_lv(c_l, c_v) + self.mi_cc_la(c_l, c_a)
-        # MI损失: 最小化s-c, 最大化c-c (提高c-c权重到0.5)
-        mi_loss = mi_sc - 0.5 * mi_cc
-        # 软约束：允许小负值(-0.5)，防止MI梯度为零导致模块完全失效
-        # 原clamp(0)过于激进，mi_sc-0.5*mi_cc天然为负，被clamp后梯度为零→MI模块被架空
-        # clamp(-0.5)：允许MI有梯度但不崩溃（不会像之前那样到-9.5）
-        mi_loss = torch.clamp(mi_loss, min=-0.5)
+        # 归一化MI损失：sigmoid将mi_sc和mi_cc分别映射到[0,1]，再做差
+        # 优势：(1) 天然有界[-0.5, 1.0]，无需clamp (2) 始终有梯度，不会被压在边界
+        # (3) MI值域归一化后，mi_sc和mi_cc在同一尺度上比较，避免mi_cc主导
+        mi_sc_norm = torch.sigmoid(mi_sc)
+        mi_cc_norm = torch.sigmoid(mi_cc)
+        mi_loss = mi_sc_norm - 0.5 * mi_cc_norm  # 范围[-0.5, 1.0]
         return mi_loss
 
 class TokenAlignmentModule(nn.Module):
