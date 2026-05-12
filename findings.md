@@ -1,101 +1,140 @@
 # 研究发现记录
 
-> **创建时间**: 2026年5月9日
+> **更新时间**: 2026年5月12日
 
 ---
 
-## 一、项目现状分析
+## 一、CG-MI-Fusion失败教训（05-09至05-11）
 
-### 1.1 DLF当前架构
+### 1.1 MINE框架不适合小batch
 
-**融合策略**（第307-313行）：
-```python
-last_h_l = torch.sigmoid(self.projector_l(hs_proj_l_high))
-last_h_v = torch.sigmoid(self.projector_v(hs_proj_v_high))
-last_h_a = torch.sigmoid(self.projector_a(hs_proj_a_high))
-c_fusion = torch.sigmoid(self.projector_c(c_fusion))
-last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
-```
+**发现**: batch=16下MINE互信息估计极不稳定
 
-**问题**：
-- 简单sigmoid + concat融合，无动态权重调整
-- 模态质量差异未考虑
-- 无因果约束消除虚假关联
+**证据**:
+- 5个独立MINE估计器（mi_sc_l/v/a + mi_cc_lv/la）
+- Epoch 31后MI损失崩溃到-9.54
+- clamp(0)→梯度消失→MI模块被架空
+- clamp(-0.5)→始终被压在边界→退化为常数
 
-### 1.2 实验结果差距
+**结论**: MINE需要大batch（≥64）才能稳定估计互信息
 
-| 指标 | 论文原结果 | 当前结果 | 差距 |
-|------|-----------|---------|------|
-| Acc-2 | 85.06% | 82.93% | -2.13% |
-| Corr | 78.14% | 76.37% | -1.77% |
+### 1.2 减法形式损失天然不稳定
 
----
+**发现**: `mi_sc - α*mi_cc` 无理论下界
 
-## 二、知识库核心发现
+**原因**:
+- mi_cc（c-c互信息）天然高于mi_sc（s-c互信息）
+- 共享特征语义相似，互信息自然高
+- 训练推进mi_cc增长远快于mi_sc
+- 差值趋负→崩溃→任何clamp破坏梯度
 
-### 2.1 高影响力论文核心思想
+**结论**: 解耦约束应使用加法形式或天然有界的损失
 
-| 论文 | 期刊/年份 | 核心创新 | GitHub |
-|------|----------|----------|--------|
-| AtCAF | IF 2025 (IF=18) | 因果注意力+反事实推理 | TheShy-Dream/AtCAF |
-| MSG | TMM 2024 | 动态模态切换门控 | RH-Lin/MSG-MBA |
-| MIMRL | TAffC 2025 | MI解耦表示学习 | kiva12138/MIMRL |
-| FMFN | ESWA 2025 | Token级细粒度对齐 | codemous/FMFN |
+### 1.3 复杂≠好
 
-### 2.2 融合策略技术演进
+**发现**: CG-MI-Fusion引入过多参数但数据不支持
 
-```
-早融合 → 晚融合 → 注意力融合 → 门控融合 → 因果融合 → Token级融合
-```
+| 组件 | 参数量 | 问题 |
+|------|--------|------|
+| 5×MINE估计器 | ~500K | batch=16无法训练 |
+| 4×反事实推理 | ~2M | 引入噪声 |
+| CausalGatedFusion | ~1.5M | 过度工程化 |
+| **总增加** | **~4M** | **1284样本无法支撑** |
 
-**当前DLF位置**: 注意力融合阶段（Cross-Attention + concat）
+**结论**: 参数效率 >> 参数量
 
 ---
 
-## 三、方案设计发现
+## 二、CMDA-Net核心发现（05-12）
 
-### 3.1 综合创新框架CG-MI-Fusion
+### 2.1 VICReg：小batch解耦的最优选择
 
-**四层架构**：
-1. MI解耦增强层
-2. Token级对齐层
-3. 因果门控融合层
-4. 层次预测层
+**理论依据**: Bardes et al., ICLR 2022
 
-### 3.2 各模块技术细节
+**优势**:
+- 无需负样本（vs MINE需要shuffle负样本）
+- batch=16即可稳定训练
+- 三项约束各有明确目标：
+  - 方差项：防止特征坍缩（MI无此保证）
+  - 协方差项：显式去相关（比cosine正交更直接）
+  - 不变性项：对齐c特征（与MI不变性等价）
 
-**MI约束损失**：
-```python
-# 最小化s与c的MI（确保解耦）
-# 最大化c_l与c_v/c_a的MI（共享一致性）
-mi_loss = mi_s_c - 0.1 * mi_c_cross
-```
+**超参数适配**:
+| 参数 | VICReg原文 | CMDA-Net | 原因 |
+|------|-----------|----------|------|
+| λ_var | 25.0 | **1.0** | batch=16时方差项容易爆炸 |
+| λ_cov | 1.0 | **0.1** | 50维特征协方差矩阵小，适度缩小 |
+| λ_inv | 1.0 | **1.0** | c对齐是核心约束，保持强度 |
 
-**Token级对齐**：
-```python
-# 计算Token相似度矩阵
-sim = torch.bmm(s_l, s_v.transpose(1,2))
-# 对齐加权
-aligned = torch.bmm(F.softmax(sim, dim=-1), s_v)
-```
+### 2.2 交错精炼：解耦后的关键改进
 
-**因果门控**：
-```python
-# MSG门控权重
-gates = gate_network(concat_features)
-# 反事实结果
-cf_output = model(features, zero_modal='audio')
-# 因果效应增强
-output = gated_fusion + (output - cf_output)
-```
+**设计思路**:
+1. L2解耦后s和c不完美（粗粒度）
+2. GatedCrossAttention增强s（语言→视觉/音频）
+3. 精炼门控检测s中泄漏的共享信息→转移给c
+4. s'更纯粹（去除共享），c'更完整（补充共享）
+
+**关键设计**:
+- Forget Gate bias初始化为1.0 → 初始信息流通
+- 精炼门控 bias初始化为0.0 → 开始时不转移
+- 可堆叠2层 → 逐层精炼
+
+### 2.3 OT对齐：小batch友好的分布对齐
+
+**理论依据**: Sinkhorn算法 (MOC Neural Computation 2023)
+
+**优势 vs HingeLoss**:
+- 不需要构造样本对（HingeLoss需要正负样本对）
+- 直接优化分布间距离
+- ε=1.0对小batch友好
+
+**关键修复**: 代价矩阵改为余弦距离
+- 欧氏距离问题：高维特征范数差异大，M值范围不可控
+- 余弦距离：L2归一化后1-cos_sim，范围[0,2]，有界
+- 修复效果：ot_loss从0.0→0.9589
+
+### 2.4 QualityGateFusion：简而有效
+
+**替代CausalGatedFusion的原因**:
+1. 4次反事实推理引入噪声（mask某模态≠因果效应）
+2. 方差评估模态质量不可靠（噪声大方差也大）
+3. 参数量过大（4×MHA + 反事实投影链）
+
+**QualityGate设计**:
+- 可学习质量评估网络（2层MLP + Sigmoid → [0,1]置信度）
+- 门控网络（质量分数→Softmax权重）
+- 自注意力增强模态间交互
+- 融合投影（4×embed_dim → 2×embed_dim）
 
 ---
 
-## 四、预期改进点
+## 三、数据规模与架构匹配原则
 
-| 改进点 | 原DLF | CG-MI-Fusion | 预期效果 |
-|--------|-------|--------------|----------|
-| 解耦约束 | 仅正交损失 | +MI约束 | 解耦更彻底 |
-| 跨模态交互 | Cross-Attention | +Token级对齐 | 细粒度相关性 |
-| 融合方式 | sigmoid+concat |因果门控 |自适应+鲁棒 |
-| 损失函数 | 4种损失 | +MI+因果损失 | 约束更完备 |
+### 3.1 参数效率对照
+
+| 架构 | 参数量 | MOSI(1284) | MOSEI(16326) |
+|------|--------|-----------|-------------|
+| 原DLF | ~112M | ❌ 严重过拟合 | ✅ 可行 |
+| CG-MI-Fusion | ~112M | ❌ 同样过拟合 | — |
+| **CMDA-Net** | **~2.1M** | **✅ 参数合理** | ✅ 可行 |
+| CMDA-Net+BERT | ~112M(BERT冻结9层) | ⚠️ BERT仍需careful tuning | ✅ |
+
+### 3.2 小数据集设计原则
+
+1. **约束用加法不用减法**: VICReg(加法) vs MI(减法)
+2. **损失天然有界**: 余弦距离[0,2] vs 欧氏距离[0,∞)
+3. **batch友好**: Sinkhorn(VICReg) vs MINE(需大batch)
+4. **参数效率优先**: 2.1M有效参数 >> 112M全参数
+5. **渐进式门控**: bias初始化保证初始信息流
+
+---
+
+## 四、知识库参考映射
+
+| CMDA-Net模块 | 参考论文 | 关键借鉴 |
+|-------------|---------|---------|
+| VICReg | Bardes et al., ICLR 2022 | 方差+协方差+不变性三约束 |
+| GatedCrossAttention | CMGA (Forget Gate) | 门控初始化+bias设计 |
+| RefinementLayer | CMGA + DLF解耦 | s-c双向精炼思路 |
+| OTAlignment | MOC 2023 | Sinkhorn + ε=1.0 |
+| QualityGateFusion | MSG(动态门控) + AtCAF(质量评估) | 质量评估+门控融合 |

@@ -144,7 +144,7 @@ def _run(args, num_workers=4, is_tune=False, from_sena=False):
         assert len(from_idx) >= 1
 
         model = []
-        model_DLF = getattr(DLF, 'DLF')(args)
+        model_DLF = DLF(args)
 
         model_distill_homo = getattr(get_distillation_kernel_homo, 'DistillationKernel')(n_classes=1,
                                                                                hidden_size=

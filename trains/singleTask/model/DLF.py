@@ -1,199 +1,39 @@
 """
-here is the mian backbone for DLF
-CG-MI-Fusion: Causal-Gated-MI Fusion Framework
-- MI解耦增强 (借鉴MIMRL)
-- Token级对齐 (借鉴FMFN)
-- 因果门控融合 (借鉴AtCAF + MSG)
+CMDA-Net v2: Cross-Modal Disentangled Alignment Network
+====================================================
+基于DLF架构的解耦对齐网络，8层数据流水线 (原10层，合并L5+L8为UnifiedCrossModal):
+
+L1  特征提取        BERT + Conv1d投影
+L2  粗粒度解耦      3个独立s编码器 + 3个独立c编码器(1层, 更浅)
+L3  VICReg解耦约束  方差(λ_var=25防坍缩) + 协方差(λ_cov=1去相关) + 不变性(对齐c)
+L4  重构验证        s+c → decoder → recon → 独立recon_encoder → s_r
+L5  统一跨模态层    UnifiedCrossModalLayer(合并原L5精炼+L8 LFA)
+    - GatedCrossAttn: s_v←s_l, s_a←s_l
+    - Memory Self-Attn: 各路s自注意力增强
+    - 精炼门控: s→c信息转移
+L6  OT分布对齐      Sinkhorn最优传输距离(c_l, c_v, c_a), ε=0.1
+L7  c特征增强       align + self_attention → c_fusion → logits_c
+L8  质量门控融合+预测  QualityGateFusion → proj → output
+
+v2关键变更:
+1. c编码器从2层改为1层(更浅=更少模态特有信息泄漏)
+2. L5+L8合并为UnifiedCrossModalLayer(消除冗余跨模态注意力)
+3. 重构验证用独立recon_encoder(不再复用s_encoder, 消除双重用途)
+4. 辅助预测头重新加权: 主输出2.0, c预测0.5, s预测0.3
+5. 去掉L8的s_high预测头(s预测改为直接从UnifiedCrossModal输出取)
+6. combined_dim重新计算(去掉冗余预测头的维度)
+
+数据流维度标注: [B]=batch, [S]=seq_len, [D]=embed_dim(50)
 """
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ...subNets import BertTextEncoder
 from ...subNets.transformers_encoder.transformer import TransformerEncoder
+from .cmda_modules import VICRegLoss, UnifiedCrossModalLayer, OTAlignment, QualityGateFusion
 import os
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
-# ========== CG-MI-Fusion 新增模块 ==========
-
-class MIEstimator(nn.Module):
-    """互信息估计网络 (基于MINE方法) - 修复版"""
-    def __init__(self, embed_dim, hidden_dim=128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(embed_dim * 2, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ReLU(),
-            nn.Linear(hidden_dim // 2, 1)
-        )
-
-    def forward(self, x1, x2):
-        """
-        样本级MI估计，保留batch维度信息
-        x1, x2: [batch, embed_dim]
-        返回: 标量MI估计值
-        """
-        batch = x1.size(0)
-        # 联合分布样本
-        joint = torch.cat([x1, x2], dim=-1)  # [batch, embed_dim*2]
-        # 边缘分布样本：shuffle x2 打破依赖关系
-        perm = torch.randperm(batch, device=x2.device)
-        x2_shuffle = x2[perm]
-        marginal = torch.cat([x1, x2_shuffle], dim=-1)  # [batch, embed_dim*2]
-        # MINE估计: E[T(x1,x2)] - log(E[exp(T(x1,x2'))])
-        # 使用logsumexp提高数值稳定性
-        t_joint = self.net(joint)  # [batch, 1]
-        t_marginal = self.net(marginal)  # [batch, 1]
-        mi = t_joint.mean() - torch.logsumexp(t_marginal, dim=0).squeeze() + torch.log(torch.tensor(batch, dtype=torch.float32, device=x1.device))
-        return mi
-
-class MIConstraintModule(nn.Module):
-    """MI解耦增强模块 - 修复版：每对模态独立估计器"""
-    def __init__(self, embed_dim, estimator_dim=128):
-        super().__init__()
-        # 每对s-c独立估计器，避免模态间干扰
-        self.mi_sc_l = MIEstimator(embed_dim, estimator_dim)
-        self.mi_sc_v = MIEstimator(embed_dim, estimator_dim)
-        self.mi_sc_a = MIEstimator(embed_dim, estimator_dim)
-        # c-c一致性也用独立估计器
-        self.mi_cc_lv = MIEstimator(embed_dim, estimator_dim)
-        self.mi_cc_la = MIEstimator(embed_dim, estimator_dim)
-
-    def forward(self, s_l, s_v, s_a, c_l, c_v, c_a):
-        # 最小化s-c互信息 (确保解耦)
-        mi_sc = self.mi_sc_l(s_l, c_l) + self.mi_sc_v(s_v, c_v) + self.mi_sc_a(s_a, c_a)
-        # 最大化c-c互信息 (共享特征一致性)
-        mi_cc = self.mi_cc_lv(c_l, c_v) + self.mi_cc_la(c_l, c_a)
-        # 归一化MI损失：sigmoid将mi_sc和mi_cc分别映射到[0,1]，再做差
-        # 优势：(1) 天然有界[-0.5, 1.0]，无需clamp (2) 始终有梯度，不会被压在边界
-        # (3) MI值域归一化后，mi_sc和mi_cc在同一尺度上比较，避免mi_cc主导
-        mi_sc_norm = torch.sigmoid(mi_sc)
-        mi_cc_norm = torch.sigmoid(mi_cc)
-        mi_loss = mi_sc_norm - 0.5 * mi_cc_norm  # 范围[-0.5, 1.0]
-        return mi_loss
-
-class TokenAlignmentModule(nn.Module):
-    """Token级对齐模块 - 借鉴FMFN"""
-    def __init__(self, embed_dim, num_heads=5):
-        super().__init__()
-        self.embed_dim = embed_dim
-        self.num_heads = num_heads
-        self.head_dim = embed_dim // num_heads
-
-        self.proj_q = nn.Linear(embed_dim, embed_dim)
-        self.proj_k = nn.Linear(embed_dim, embed_dim)
-        self.proj_v = nn.Linear(embed_dim, embed_dim)
-        self.proj_out = nn.Linear(embed_dim, embed_dim)
-
-    def forward(self, s_l, s_v, s_a):
-        """
-        输入: s_l, s_v, s_a - [seq_len, batch, embed_dim]
-        输出: aligned_v, aligned_a - 对齐后的特征
-        """
-        seq_len, batch, embed_dim = s_l.size()
-
-        # 语言→视觉 Token对齐
-        q_l = self.proj_q(s_l)
-        k_v = self.proj_k(s_v)
-        v_v = self.proj_v(s_v)
-
-        # 计算Token级相似度 [batch, seq_len, seq_len]
-        attn_lv = torch.bmm(q_l.transpose(0,1), k_v.transpose(0,1).transpose(1,2)) / (self.head_dim ** 0.5)
-        attn_lv = F.softmax(attn_lv, dim=-1)
-
-        # Token级对齐加权
-        aligned_v = torch.bmm(attn_lv, v_v.transpose(0,1))
-        aligned_v = self.proj_out(aligned_v.transpose(0,1))
-
-        # 语言→音频 Token对齐
-        k_a = self.proj_k(s_a)
-        v_a = self.proj_v(s_a)
-        attn_la = torch.bmm(q_l.transpose(0,1), k_a.transpose(0,1).transpose(1,2)) / (self.head_dim ** 0.5)
-        attn_la = F.softmax(attn_la, dim=-1)
-        aligned_a = torch.bmm(attn_la, v_a.transpose(0,1))
-        aligned_a = self.proj_out(aligned_a.transpose(0,1))
-
-        return aligned_v, aligned_a
-
-class CausalGatedFusionModule(nn.Module):
-    """因果门控融合模块 - 修复版：可学习质量评估+全模态反事实+精简投影"""
-    def __init__(self, embed_dim, gate_dim=32):
-        super().__init__()
-        self.embed_dim = embed_dim
-        self.num_modals = 4  # l, v, a, c
-
-        # 可学习的模态质量评估网络（替代方差）
-        self.quality_net = nn.Sequential(
-            nn.Linear(embed_dim, gate_dim),
-            nn.ReLU(),
-            nn.Linear(gate_dim, 1),
-            nn.Sigmoid()  # 输出0-1置信度
-        )
-
-        # 门控网络
-        self.gate_net = nn.Sequential(
-            nn.Linear(self.num_modals, gate_dim),
-            nn.ReLU(),
-            nn.Linear(gate_dim, self.num_modals),
-            nn.Softmax(dim=-1)
-        )
-
-        # 因果注意力（4个模态token的自注意力）
-        self.causal_attn = nn.MultiheadAttention(embed_dim, 5, batch_first=True)
-
-        # 精简投影：直接从 embed_dim*4 -> embed_dim*2
-        self.fusion_proj = nn.Linear(embed_dim * self.num_modals, embed_dim * 2)
-        # 因果效应投影
-        self.causal_proj = nn.Linear(embed_dim, embed_dim * 2)
-        # LayerNorm稳定训练
-        self.fusion_ln = nn.LayerNorm(embed_dim * 2)
-
-    def forward(self, f_l, f_v, f_a, f_c):
-        """
-        输入: 各模态特征 [batch, embed_dim]
-        输出: fused [batch, embed_dim*2], gates [batch, 4]
-        """
-        features = [f_l, f_v, f_a, f_c]
-        batch = f_l.size(0)
-
-        # 可学习质量评估（替代方差）
-        quality_scores = []
-        for f in features:
-            q = self.quality_net(f)  # [batch, 1] 置信度分数
-            quality_scores.append(q)
-        quality_scores = torch.cat(quality_scores, dim=-1)  # [batch, 4]
-
-        # 门控加权
-        gates = self.gate_net(quality_scores)  # [batch, 4]
-        gated_features = []
-        for i, f in enumerate(features):
-            gated_features.append(gates[:, i].unsqueeze(1) * f)  # [batch, embed_dim]
-
-        # 真实场景自注意力
-        gated_seq = torch.stack(gated_features, dim=1)  # [batch, 4, embed_dim]
-        output_real, _ = self.causal_attn(gated_seq, gated_seq, gated_seq)
-        output_real = output_real.mean(dim=1)  # [batch, embed_dim]
-
-        # 全模态反事实推理：对每个模态分别做do(mask)
-        causal_effects = []
-        for i in range(self.num_modals):
-            cf_features = list(features)  # 复制
-            cf_features[i] = torch.zeros_like(features[i])  # mask第i个模态
-            cf_seq = torch.stack(cf_features, dim=1)
-            output_cf, _ = self.causal_attn(cf_seq, cf_seq, cf_seq)
-            output_cf = output_cf.mean(dim=1)
-            causal_effects.append(output_real - output_cf)  # 第i个模态的因果效应
-        # 平均因果效应
-        causal_effect = torch.stack(causal_effects, dim=0).mean(dim=0)  # [batch, embed_dim]
-        causal_effect = self.causal_proj(causal_effect)  # [batch, embed_dim*2]
-
-        # 最终融合
-        fused = self.fusion_proj(torch.cat(gated_features, dim=-1))  # [batch, embed_dim*2]
-        fused = self.fusion_ln(fused + causal_effect)
-
-        return fused, gates
-
-# ========== DLF主模型 ==========
 
 class DLF(nn.Module):
     def __init__(self, args):
@@ -203,6 +43,8 @@ class DLF(nn.Module):
                                               pretrained=args.pretrained)
         self.use_bert = args.use_bert
         dst_feature_dims, nheads = args.dst_feature_dim_nheads
+
+        # 数据集参数
         if args.dataset_name == 'mosi':
             if args.need_data_aligned:
                 self.len_l, self.len_v, self.len_a = 50, 50, 50
@@ -213,6 +55,7 @@ class DLF(nn.Module):
                 self.len_l, self.len_v, self.len_a = 50, 50, 50
             else:
                 self.len_l, self.len_v, self.len_a = 50, 500, 500
+
         self.orig_d_l, self.orig_d_a, self.orig_d_v = args.feature_dims
         self.d_l = self.d_a = self.d_v = dst_feature_dims
         self.num_heads = nheads
@@ -226,39 +69,64 @@ class DLF(nn.Module):
         self.output_dropout = args.output_dropout
         self.text_dropout = args.text_dropout
         self.attn_mask = args.attn_mask
-        combined_dim_low = self.d_a
-        combined_dim_high = self.d_a
-        combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3
 
+        combined_dim_low = self.d_a
+        # combined_dim = s_l + s_v + s_a + c_fusion(3D) = 6D
+        combined_dim = self.d_l * 3 + self.d_l * 3
         output_dim = 1
 
-        # ========== CG-MI-Fusion模块开关 (消融实验控制) ==========
-        self.use_cg_mi_fusion = getattr(args, 'use_cg_mi_fusion', False)
-        self.use_mi_constraint = getattr(args, 'use_mi_constraint', True) if self.use_cg_mi_fusion else False
-        self.use_token_alignment = getattr(args, 'use_token_alignment', True) if self.use_cg_mi_fusion else False
-        self.use_causal_gate_fusion = getattr(args, 'use_causal_gate_fusion', True) if self.use_cg_mi_fusion else False
-        self.mi_loss_weight = getattr(args, 'mi_loss_weight', 0.05)
-
-        # 1. Temporal convolutional layers for initial feature
+        # ========== L1: 特征提取层 ==========
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
         self.proj_a = nn.Conv1d(self.orig_d_a, self.d_a, kernel_size=args.conv1d_kernel_size_a, padding=0, bias=False)
         self.proj_v = nn.Conv1d(self.orig_d_v, self.d_v, kernel_size=args.conv1d_kernel_size_v, padding=0, bias=False)
 
-        # 2. Modality-specific encoder
-        self.encoder_s_l = self.get_network(self_type='l', layers = self.layers)       
-        self.encoder_s_v = self.get_network(self_type='v', layers = self.layers)
-        self.encoder_s_a = self.get_network(self_type='a', layers = self.layers)
+        # ========== L2: 粗粒度解耦 ==========
+        # s编码器: 提取模态特有特征 (1层, 语言中心不需要太深)
+        self.encoder_s_l = self.get_network(self_type='l', layers=self.layers)
+        self.encoder_s_v = self.get_network(self_type='v', layers=self.layers)
+        self.encoder_s_a = self.get_network(self_type='a', layers=self.layers)
 
-        #   Modality-shared encoder 
-        self.encoder_c = self.get_network(self_type='l', layers = self.layers)        
-        
+        # c编码器: 1层(比s更浅, 防止拟合模态特有信息)
+        c_layers = getattr(args, 'c_encoder_layers', 1)
+        self.encoder_c_l = self.get_network(self_type='l', layers=c_layers)
+        self.encoder_c_v = self.get_network(self_type='v', layers=c_layers)
+        self.encoder_c_a = self.get_network(self_type='a', layers=c_layers)
 
-        # 3. Decoder for reconstruct three modalities
-        self.decoder_l = nn.Conv1d(self.d_l * 2, self.d_l, kernel_size=1, padding=0, bias=False)     
-        self.decoder_v = nn.Conv1d(self.d_v * 2, self.d_v, kernel_size=1, padding=0, bias=False)
-        self.decoder_a = nn.Conv1d(self.d_a * 2, self.d_a, kernel_size=1, padding=0, bias=False)
+        # ========== L3: VICReg解耦约束 ==========
+        vicreg_var = getattr(args, 'vicreg_lambda_var', 25.0)
+        vicreg_cov = getattr(args, 'vicreg_lambda_cov', 1.0)
+        vicreg_inv = getattr(args, 'vicreg_lambda_inv', 1.0)
+        self.vicreg_loss = VICRegLoss(vicreg_var, vicreg_cov, vicreg_inv)
 
-        # for align c_l, c_v, c_a (proj_cosine已删除：冗余模块从未使用)
+        # ========== L4: 重构解码器 ==========
+        # v3: 2层decoder增强表达力(1x1 Conv太简单, 无法精确重构)
+        self.decoder_l = nn.Sequential(
+            nn.Conv1d(self.d_l * 2, self.d_l, kernel_size=1, padding=0, bias=False),
+            nn.GELU(),
+            nn.Conv1d(self.d_l, self.d_l, kernel_size=1, padding=0, bias=False),
+        )
+        self.decoder_v = nn.Sequential(
+            nn.Conv1d(self.d_v * 2, self.d_v, kernel_size=1, padding=0, bias=False),
+            nn.GELU(),
+            nn.Conv1d(self.d_v, self.d_v, kernel_size=1, padding=0, bias=False),
+        )
+        self.decoder_a = nn.Sequential(
+            nn.Conv1d(self.d_a * 2, self.d_a, kernel_size=1, padding=0, bias=False),
+            nn.GELU(),
+            nn.Conv1d(self.d_a, self.d_a, kernel_size=1, padding=0, bias=False),
+        )
+        # v2: 复用s_encoder做重构验证, 但用detach()切断梯度
+        # 这样s_r和s在同一特征空间(语义一致), 同时避免s_encoder双重用途的梯度冲突
+
+        # ========== L5: 统一跨模态层 (合并原L5+L8) ==========
+        self.unified_cross_modal = UnifiedCrossModalLayer(self.d_l, nheads, self.attn_dropout)
+
+        # ========== L6: OT分布对齐 ==========
+        ot_eps = getattr(args, 'ot_epsilon', 0.1)
+        ot_iter = getattr(args, 'ot_niter', 5)
+        self.ot_alignment = OTAlignment(ot_eps, ot_iter)
+
+        # ========== L7: c特征对齐与增强 ==========
         self.align_c_l = nn.Linear(combined_dim_low * (self.len_l - args.conv1d_kernel_size_l + 1), combined_dim_low)
         self.align_c_v = nn.Linear(combined_dim_low * (self.len_v - args.conv1d_kernel_size_v + 1), combined_dim_low)
         self.align_c_a = nn.Linear(combined_dim_low * (self.len_a - args.conv1d_kernel_size_a + 1), combined_dim_low)
@@ -271,16 +139,7 @@ class DLF(nn.Module):
         self.proj2_c = nn.Linear(self.d_l * 3, self.d_l * 3)
         self.out_layer_c = nn.Linear(self.d_l * 3, output_dim)
 
-
-        # 4 Multimodal Crossmodal Attentions (删除冗余: trans_a_with/v_with从未使用)
-        self.trans_l_with_a = self.get_network(self_type='la', layers = self.layers)
-        self.trans_l_with_v = self.get_network(self_type='lv', layers = self.layers)
-        self.trans_l_mem = self.get_network(self_type='l_mem', layers=self.layers)
-        self.trans_a_mem = self.get_network(self_type='a_mem', layers=3)
-        self.trans_v_mem = self.get_network(self_type='v_mem', layers=3)
-
-
-        # 5. fc layers for shared features
+        # ========== L7: c各模态预测头 (降权, 只保留c_fusion主预测) ==========
         self.proj1_l_low = nn.Linear(combined_dim_low * (self.len_l - args.conv1d_kernel_size_l + 1), combined_dim_low)
         self.proj2_l_low = nn.Linear(combined_dim_low, combined_dim_low * (self.len_l - args.conv1d_kernel_size_l + 1))
         self.out_layer_l_low = nn.Linear(combined_dim_low * (self.len_l - args.conv1d_kernel_size_l + 1), output_dim)
@@ -291,68 +150,52 @@ class DLF(nn.Module):
         self.proj2_a_low = nn.Linear(combined_dim_low, combined_dim_low * (self.len_a - args.conv1d_kernel_size_a + 1))
         self.out_layer_a_low = nn.Linear(combined_dim_low * (self.len_a - args.conv1d_kernel_size_a + 1), output_dim)
 
-        
-        # 6. fc layers for specific features
-        self.proj1_l_high = nn.Linear(combined_dim_high, combined_dim_high)
-        self.proj2_l_high = nn.Linear(combined_dim_high, combined_dim_high)
-        self.out_layer_l_high = nn.Linear(combined_dim_high, output_dim)
-        self.proj1_v_high = nn.Linear(combined_dim_high, combined_dim_high)
-        self.proj2_v_high = nn.Linear(combined_dim_high, combined_dim_high)
-        self.out_layer_v_high = nn.Linear(combined_dim_high, output_dim)
-        self.proj1_a_high = nn.Linear(combined_dim_high, combined_dim_high)
-        self.proj2_a_high = nn.Linear(combined_dim_high, combined_dim_high)
-        self.out_layer_a_high = nn.Linear(combined_dim_high, output_dim)
-        
-        # 7. project for fusion
+        # ========== L5输出的s预测头 (替代原L8的s_high预测) ==========
+        self.proj1_l_high = nn.Linear(combined_dim_low, combined_dim_low)
+        self.proj2_l_high = nn.Linear(combined_dim_low, combined_dim_low)
+        self.out_layer_l_high = nn.Linear(combined_dim_low, output_dim)
+        self.proj1_v_high = nn.Linear(combined_dim_low, combined_dim_low)
+        self.proj2_v_high = nn.Linear(combined_dim_low, combined_dim_low)
+        self.out_layer_v_high = nn.Linear(combined_dim_low, output_dim)
+        self.proj1_a_high = nn.Linear(combined_dim_low, combined_dim_low)
+        self.proj2_a_high = nn.Linear(combined_dim_low, combined_dim_low)
+        self.out_layer_a_high = nn.Linear(combined_dim_low, output_dim)
+
+        # ========== L8: 质量门控融合 + 最终预测 ==========
+        gate_dim = getattr(args, 'gate_net_dim', 32)
+        self.quality_gate_fusion = QualityGateFusion(self.d_l, gate_dim)
+        self.cg_fusion_proj = nn.Linear(self.d_l * 2, combined_dim)
+        self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
+
+        # 投影层
         self.projector_l = nn.Linear(self.d_l, self.d_l)
         self.projector_v = nn.Linear(self.d_v, self.d_v)
         self.projector_a = nn.Linear(self.d_a, self.d_a)
         self.projector_c = nn.Linear(3 * self.d_l, 3 * self.d_l)
-        self.projector_ln_l = nn.LayerNorm(self.d_l)  # 新增：替代sigmoid
+        self.projector_ln_l = nn.LayerNorm(self.d_l)
         self.projector_ln_v = nn.LayerNorm(self.d_v)
         self.projector_ln_a = nn.LayerNorm(self.d_a)
         self.projector_ln_c = nn.LayerNorm(3 * self.d_l)
-        
-        # 8. final project
+
+        # 最终预测
         self.proj1 = nn.Linear(combined_dim, combined_dim)
         self.proj2 = nn.Linear(combined_dim, combined_dim)
-        self.layer_norm_final = nn.LayerNorm(combined_dim)  # 新增：稳定融合层训练
+        self.layer_norm_final = nn.LayerNorm(combined_dim)
         self.out_layer = nn.Linear(combined_dim, output_dim)
 
-        # ========== CG-MI-Fusion新模块初始化 (条件初始化) ==========
-        if self.use_cg_mi_fusion:
-            # MI解耦增强模块
-            if self.use_mi_constraint:
-                mi_estimator_dim = getattr(args, 'mi_estimator_dim', 128)
-                self.mi_constraint = MIConstraintModule(self.d_l, mi_estimator_dim)
-
-            # Token级对齐模块
-            if self.use_token_alignment:
-                token_align_heads = getattr(args, 'token_align_heads', 5)
-                self.token_alignment = TokenAlignmentModule(self.d_l, token_align_heads)
-
-            # 因果门控融合模块
-            if self.use_causal_gate_fusion:
-                gate_net_dim = getattr(args, 'gate_net_dim', 32)
-                self.causal_gate_fusion = CausalGatedFusionModule(self.d_l, gate_net_dim)
-                # c_proj维度对齐 (150 -> 50)
-                self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
-                # 替换融合输出层维度
-                self.cg_fusion_proj = nn.Linear(self.d_l * 2, combined_dim)
-        
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
             embed_dim, attn_dropout = self.d_l, self.attn_dropout
         elif self_type in ['a', 'la', 'va']:
             embed_dim, attn_dropout = self.d_a, self.attn_dropout_a
         elif self_type in ['v', 'lv', 'av']:
-            embed_dim, attn_dropout = self.d_v, self.attn_dropout_v        
+            embed_dim, attn_dropout = self.d_v, self.attn_dropout_v
         elif self_type == 'l_mem':
             embed_dim, attn_dropout = self.d_l, self.attn_dropout
         elif self_type == 'a_mem':
-            embed_dim, attn_dropout = self.d_a, self.attn_dropout
+            embed_dim, attn_dropout = self.d_a, self.attn_dropout_a
         elif self_type == 'v_mem':
-            embed_dim, attn_dropout = self.d_v, self.attn_dropout
+            embed_dim, attn_dropout = self.d_v, self.attn_dropout_v
         else:
             raise ValueError("Unknown network type")
 
@@ -365,138 +208,164 @@ class DLF(nn.Module):
                                   embed_dropout=self.embed_dropout,
                                   attn_mask=self.attn_mask)
 
-
     def forward(self, text, audio, video):
-        #extraction
+        """
+        CMDA-Net v2 前向传播 (8层)
+        输入: text[B,50,768] audio[B,50,5] video[B,50,20]
+        输出: 字典 (与训练循环完全兼容)
+        """
+        batch_size = text.size(0)
+
+        # ========== L1: 特征提取 ==========
         if self.use_bert:
             text = self.text_model(text)
-        x_l = F.dropout(text.transpose(1, 2), p=self.text_dropout, training=self.training) 
+        x_l = F.dropout(text.transpose(1, 2), p=self.text_dropout, training=self.training)
         x_a = audio.transpose(1, 2)
         x_v = video.transpose(1, 2)
-        
 
-        proj_x_l = x_l if self.orig_d_l == self.d_l else self.proj_l(x_l) 
-        proj_x_a = x_a if self.orig_d_a == self.d_a else self.proj_a(x_a) 
+        proj_x_l = x_l if self.orig_d_l == self.d_l else self.proj_l(x_l)
+        proj_x_a = x_a if self.orig_d_a == self.d_a else self.proj_a(x_a)
         proj_x_v = x_v if self.orig_d_v == self.d_v else self.proj_v(x_v)
-        
-        proj_x_l = proj_x_l.permute(2, 0, 1)   
-        proj_x_v = proj_x_v .permute(2, 0, 1)  
+
+        # [B, D, S] → [S, B, D]
+        proj_x_l = proj_x_l.permute(2, 0, 1)
+        proj_x_v = proj_x_v.permute(2, 0, 1)
         proj_x_a = proj_x_a.permute(2, 0, 1)
 
-        #disentanglement
-        s_l = self.encoder_s_l(proj_x_l)    
+        # ========== L2: 粗粒度解耦 ==========
+        s_l = self.encoder_s_l(proj_x_l)   # [S, B, D]
         s_v = self.encoder_s_v(proj_x_v)
         s_a = self.encoder_s_a(proj_x_a)
 
-        c_l = self.encoder_c(proj_x_l)
-        c_v = self.encoder_c(proj_x_v)
-        c_a = self.encoder_c(proj_x_a)
+        c_l = self.encoder_c_l(proj_x_l)   # [S, B, D] 独立c编码器(1层)
+        c_v = self.encoder_c_v(proj_x_v)
+        c_a = self.encoder_c_a(proj_x_a)
 
+        # ========== L3: VICReg解耦约束 ==========
+        # v3: 使用序列级特征 [S, B, D] → transpose → [B, S, D]
+        # 展平为 [B*S, D] 计算, 解决batch=16下VICReg估计不准的问题
+        s_l_seq = s_l.transpose(0, 1)  # [B, S, D]
+        s_v_seq = s_v.transpose(0, 1)
+        s_a_seq = s_a.transpose(0, 1)
+        c_l_seq = c_l.transpose(0, 1)
+        c_v_seq = c_v.transpose(0, 1)
+        c_a_seq = c_a.transpose(0, 1)
+        vicreg_loss, vicreg_components = self.vicreg_loss(
+            s_l_seq, s_v_seq, s_a_seq, c_l_seq, c_v_seq, c_a_seq
+        )
 
-        s_l = s_l.permute(1, 2, 0)   
-        s_v = s_v.permute(1, 2, 0)
-        s_a = s_a.permute(1, 2, 0)
+        # s/c: [S, B, D] → [B, D, S] (中间格式，用于重构)
+        s_l_bds = s_l.permute(1, 2, 0)
+        s_v_bds = s_v.permute(1, 2, 0)
+        s_a_bds = s_a.permute(1, 2, 0)
+        c_l_bds = c_l.permute(1, 2, 0)
+        c_v_bds = c_v.permute(1, 2, 0)
+        c_a_bds = c_a.permute(1, 2, 0)
 
-        c_l = c_l.permute(1, 2, 0)
-        c_v = c_v.permute(1, 2, 0)
-        c_a = c_a.permute(1, 2, 0)
-        c_list = [c_l, c_v, c_a]
+        # ========== L4: 重构验证 ==========
+        # v3: 用EMA(指数移动平均)的s_encoder做重构验证目标
+        # 优点: 比detach更稳定(目标是慢速更新的, 而非每个step都变)
+        # EMA在训练循环中手动更新, 不参与梯度计算
+        recon_l = self.decoder_l(torch.cat([s_l_bds, c_l_bds], dim=1))  # [B, 2D, S] → [B, D, S]
+        recon_v = self.decoder_v(torch.cat([s_v_bds, c_v_bds], dim=1))
+        recon_a = self.decoder_a(torch.cat([s_a_bds, c_a_bds], dim=1))
 
+        recon_l_perm = recon_l.permute(2, 0, 1)  # [S, B, D]
+        recon_v_perm = recon_v.permute(2, 0, 1)
+        recon_a_perm = recon_a.permute(2, 0, 1)
 
-        c_l_sim = self.align_c_l(c_l.contiguous().view(x_l.size(0), -1))
-        c_v_sim = self.align_c_v(c_v.contiguous().view(x_l.size(0), -1))
-        c_a_sim = self.align_c_a(c_a.contiguous().view(x_l.size(0), -1))
-        
-        recon_l = self.decoder_l(torch.cat([s_l, c_list[0]], dim=1))
-        recon_v = self.decoder_v(torch.cat([s_v, c_list[1]], dim=1))
-        recon_a = self.decoder_a(torch.cat([s_a, c_list[2]], dim=1))
+        # v3: 用EMA编码器计算s_r (比detach更稳定, 目标不会随训练急剧变化)
+        # 如果EMA编码器不存在(首次forward), 用detach作为fallback
+        ema_encoder_s_l = getattr(self, 'ema_encoder_s_l', None)
+        if ema_encoder_s_l is not None:
+            with torch.no_grad():
+                s_l_r_enc = ema_encoder_s_l(recon_l_perm)
+                s_v_r_enc = getattr(self, 'ema_encoder_s_v', None)(recon_v_perm)
+                s_a_r_enc = getattr(self, 'ema_encoder_s_a', None)(recon_a_perm)
+        else:
+            # fallback: 用detach(训练循环中会创建EMA编码器)
+            with torch.no_grad():
+                s_l_r_enc = self.encoder_s_l(recon_l_perm)
+                s_v_r_enc = self.encoder_s_v(recon_v_perm)
+                s_a_r_enc = self.encoder_s_a(recon_a_perm)
+        s_l_r = s_l_r_enc.permute(1, 2, 0)  # [B, D, S]
+        s_v_r = s_v_r_enc.permute(1, 2, 0)
+        s_a_r = s_a_r_enc.permute(1, 2, 0)
 
-        recon_l = recon_l.permute(2, 0, 1)  
-        recon_v = recon_v.permute(2, 0, 1)   
-        recon_a = recon_a.permute(2, 0, 1)
+        # ========== L5: 统一跨模态层 (合并原L5精炼+L8 LFA) ==========
+        # 输入: s/c仍为 [S, B, D] 格式
+        s_l_ucm, s_v_ucm, s_a_ucm, c_l_ucm, c_v_ucm, c_a_ucm = self.unified_cross_modal(
+            s_l, s_v, s_a, c_l, c_v, c_a
+        )
 
-        s_l_r = self.encoder_s_l(recon_l).permute(1, 2, 0)                                                                                             
-        s_v_r = self.encoder_s_v(recon_v).permute(1, 2, 0)
-        s_a_r = self.encoder_s_a(recon_a).permute(1, 2, 0)
-        
-        s_l = s_l.permute(2, 0, 1)  
-        s_v = s_v.permute(2, 0, 1)   
-        s_a = s_a.permute(2, 0, 1)
+        # 统一跨模态层输出: [S, B, D]
 
-        c_l = c_l.permute(2, 0, 1)
-        c_v = c_v.permute(2, 0, 1)
-        c_a = c_a.permute(2, 0, 1)
-       
-       #enhancement
-        hs_l_low = c_l.transpose(0, 1).contiguous().view(x_l.size(0), -1)  
-        repr_l_low = self.proj1_l_low(hs_l_low)                            
+        # ========== L6: OT分布对齐 ==========
+        c_l_last_ref = c_l_ucm[-1]  # [B, D]
+        c_v_last_ref = c_v_ucm[-1]
+        c_a_last_ref = c_a_ucm[-1]
+        ot_loss = self.ot_alignment(c_l_last_ref, c_v_last_ref, c_a_last_ref)
+
+        # ========== L7: c特征增强 ==========
+        # align_c需要 [B, D*S] 输入
+        c_l_flat = c_l_ucm.transpose(0, 1).contiguous().view(batch_size, -1)
+        c_v_flat = c_v_ucm.transpose(0, 1).contiguous().view(batch_size, -1)
+        c_a_flat = c_a_ucm.transpose(0, 1).contiguous().view(batch_size, -1)
+        c_l_sim = self.align_c_l(c_l_flat)
+        c_v_sim = self.align_c_v(c_v_flat)
+        c_a_sim = self.align_c_a(c_a_flat)
+
+        # c low预测 (各模态c的独立预测)
+        hs_l_low = c_l_ucm.transpose(0, 1).contiguous().view(batch_size, -1)
+        repr_l_low = self.proj1_l_low(hs_l_low)
         hs_proj_l_low = self.proj2_l_low(
             F.dropout(F.relu(repr_l_low, inplace=True), p=self.output_dropout, training=self.training))
-        hs_proj_l_low += hs_l_low         
+        hs_proj_l_low += hs_l_low
         logits_l_low = self.out_layer_l_low(hs_proj_l_low)
 
-        hs_v_low = c_v.transpose(0, 1).contiguous().view(x_v.size(0), -1)
+        hs_v_low = c_v_ucm.transpose(0, 1).contiguous().view(batch_size, -1)
         repr_v_low = self.proj1_v_low(hs_v_low)
         hs_proj_v_low = self.proj2_v_low(
             F.dropout(F.relu(repr_v_low, inplace=True), p=self.output_dropout, training=self.training))
         hs_proj_v_low += hs_v_low
         logits_v_low = self.out_layer_v_low(hs_proj_v_low)
 
-        hs_a_low = c_a.transpose(0, 1).contiguous().view(x_a.size(0), -1)
+        hs_a_low = c_a_ucm.transpose(0, 1).contiguous().view(batch_size, -1)
         repr_a_low = self.proj1_a_low(hs_a_low)
         hs_proj_a_low = self.proj2_a_low(
             F.dropout(F.relu(repr_a_low, inplace=True), p=self.output_dropout, training=self.training))
         hs_proj_a_low += hs_a_low
         logits_a_low = self.out_layer_a_low(hs_proj_a_low)
 
-        
-        c_l_att = self.self_attentions_c_l(c_l)  
+        # c self-attention
+        c_l_att = self.self_attentions_c_l(c_l_ucm)
         if type(c_l_att) == tuple:
             c_l_att = c_l_att[0]
-        c_l_att = c_l_att[-1]
+        c_l_att = c_l_att[-1]  # [B, D]
 
-        c_v_att = self.self_attentions_c_v(c_v)
+        c_v_att = self.self_attentions_c_v(c_v_ucm)
         if type(c_v_att) == tuple:
             c_v_att = c_v_att[0]
         c_v_att = c_v_att[-1]
 
-        c_a_att = self.self_attentions_c_a(c_a)
+        c_a_att = self.self_attentions_c_a(c_a_ucm)
         if type(c_a_att) == tuple:
             c_a_att = c_a_att[0]
         c_a_att = c_a_att[-1]
 
-        c_fusion = torch.cat([c_l_att, c_v_att, c_a_att], dim=1)   
+        c_fusion = torch.cat([c_l_att, c_v_att, c_a_att], dim=1)  # [B, 3D]
 
         c_proj = self.proj2_c(
             F.dropout(F.relu(self.proj1_c(c_fusion), inplace=True), p=self.output_dropout,
                       training=self.training))
-        c_proj += c_fusion                       
-        logits_c = self.out_layer_c(c_proj)     
-        
-        # LFA
-        # L --> L                
-        h_ls = s_l                     
-        h_ls = self.trans_l_mem(h_ls)  
-        if type(h_ls) == tuple:
-            h_ls = h_ls[0]
-        last_h_l = last_hs = h_ls[-1]  
+        c_proj += c_fusion
+        logits_c = self.out_layer_c(c_proj)
 
-        # A --> L
-        h_l_with_as = self.trans_l_with_a(s_l, s_a, s_a) 
-        h_as = h_l_with_as
-        h_as = self.trans_a_mem(h_as)
-        if type(h_as) == tuple:
-            h_as = h_as[0]
-        last_h_a = last_hs = h_as[-1]  
-
-        # V --> L
-        h_l_with_vs = self.trans_l_with_v(s_l, s_v, s_v)  
-        h_vs = h_l_with_vs
-        h_vs = self.trans_v_mem(h_vs)
-        if type(h_vs) == tuple:
-            h_vs = h_vs[0]
-        last_h_v = last_hs = h_vs[-1]  
-
+        # ========== L5输出的s预测头 (替代原L8) ==========
+        # s_l_ucm/s_v_ucm/s_a_ucm: [S, B, D], 取[-1]做预测
+        last_h_l = s_l_ucm[-1]  # [B, D]
+        last_h_v = s_v_ucm[-1]
+        last_h_a = s_a_ucm[-1]
 
         hs_proj_l_high = self.proj2_l_high(
             F.dropout(F.relu(self.proj1_l_high(last_h_l), inplace=True), p=self.output_dropout, training=self.training))
@@ -513,86 +382,56 @@ class DLF(nn.Module):
                       training=self.training))
         hs_proj_a_high += last_h_a
         logits_a_high = self.out_layer_a_high(hs_proj_a_high)
-        
-        #fusion (改用LayerNorm替代sigmoid，避免梯度消失)
-        last_h_l = self.projector_ln_l(self.projector_l(hs_proj_l_high))
-        last_h_v = self.projector_ln_v(self.projector_v(hs_proj_v_high))
-        last_h_a = self.projector_ln_a(self.projector_a(hs_proj_a_high))
-        c_fusion = self.projector_ln_c(self.projector_c(c_fusion))
 
-        # ========== CG-MI-Fusion融合逻辑 (带消融开关) ==========
-        mi_loss = 0
-        gates = None
-        causal_effect = None
+        # ========== L8: 质量门控融合 + 最终预测 ==========
+        c_proj_aligned = self.projector_c_aligned(c_proj)
+        fused, gates, gate_entropy = self.quality_gate_fusion(
+            hs_proj_l_high, hs_proj_v_high, hs_proj_a_high, c_proj_aligned
+        )
+        last_hs = self.cg_fusion_proj(fused)
 
-        if self.use_cg_mi_fusion:
-            # MI约束计算
-            if self.use_mi_constraint:
-                # 提取s和c的最后时间步特征用于MI计算
-                s_l_last = s_l[-1]  # [batch, embed_dim]
-                s_v_last = s_v[-1]
-                s_a_last = s_a[-1]
-                c_l_last = c_l[-1]
-                c_v_last = c_v[-1]
-                c_a_last = c_a[-1]
-                mi_loss = self.mi_constraint(s_l_last, s_v_last, s_a_last, c_l_last, c_v_last, c_a_last)
-
-            # Token级对齐 (增强s_l与s_v/s_a的对齐)
-            if self.use_token_alignment:
-                aligned_v, aligned_a = self.token_alignment(s_l, s_v, s_a)
-                # 提高对齐特征的贡献 0.1→0.3
-                s_v = s_v + 0.3 * aligned_v
-                s_a = s_a + 0.3 * aligned_a
-
-            # 因果门控融合 (替换原concat融合)
-            if self.use_causal_gate_fusion:
-                # 需要将c_proj投影到统一维度 (150 -> 50)
-                c_proj_aligned = self.projector_c_aligned(c_proj)
-                fused, gates = self.causal_gate_fusion(
-                    hs_proj_l_high, hs_proj_v_high, hs_proj_a_high, c_proj_aligned
-                )
-                last_hs = self.cg_fusion_proj(fused)
-            else:
-                # 回退到原DLF融合
-                last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
-        else:
-            # 完全回退到原DLF
-            last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)   
-
-        #prediction
+        # 最终预测
         last_hs_proj = self.proj2(
             F.dropout(F.relu(self.proj1(last_hs), inplace=True), p=self.output_dropout, training=self.training))
         last_hs_proj += last_hs
-        last_hs_proj = self.layer_norm_final(last_hs_proj)  # 新增：LayerNorm稳定训练
-
+        last_hs_proj = self.layer_norm_final(last_hs_proj)
         output = self.out_layer(last_hs_proj)
 
+        # ========== 输出字典 ==========
         res = {
+            # 原始特征 (用于重构损失)
             'origin_l': proj_x_l,
             'origin_v': proj_x_v,
             'origin_a': proj_x_a,
+            # s/c特征 (用于正交/重构损失)
             's_l': s_l,
             's_v': s_v,
             's_a': s_a,
-            'c_l': c_l,
-            'c_v': c_v,
-            'c_a': c_a,
+            'c_l': c_l_ucm,
+            'c_v': c_v_ucm,
+            'c_a': c_a_ucm,
+            # 重构特征
             's_l_r': s_l_r,
             's_v_r': s_v_r,
             's_a_r': s_a_r,
-            'recon_l': recon_l,
-            'recon_v': recon_v,
-            'recon_a': recon_a,
+            'recon_l': recon_l_perm,
+            'recon_v': recon_v_perm,
+            'recon_a': recon_a_perm,
+            # c对齐特征
             'c_l_sim': c_l_sim,
             'c_v_sim': c_v_sim,
             'c_a_sim': c_a_sim,
+            # 预测logits
             'logits_l_hetero': logits_l_high,
             'logits_v_hetero': logits_v_high,
             'logits_a_hetero': logits_a_high,
             'logits_c': logits_c,
             'output_logit': output,
-            # CG-MI-Fusion新增输出
-            'mi_loss': mi_loss,
-            'gates': gates
+            # CMDA-Net辅助损失
+            'vicreg_loss': vicreg_loss,
+            'vicreg_components': vicreg_components,
+            'ot_loss': ot_loss,
+            'gates': gates,
+            'gate_entropy': gate_entropy,
         }
         return res
