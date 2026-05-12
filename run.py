@@ -10,7 +10,7 @@ from config import get_config_regression
 from data_loader import MMDataLoader
 from trains import ATIO
 from utils import assign_gpu, setup_seed
-from trains.singleTask.model import DLF
+from trains.singleTask.model import DLF, DLF_IDR
 from trains.singleTask.distillnets import get_distillation_kernel, get_distillation_kernel_homo
 from trains.singleTask.misc import softmax
 import sys
@@ -127,14 +127,12 @@ def _run(args, num_workers=4, is_tune=False, from_sena=False):
     dataloader = MMDataLoader(args, num_workers)
 
     if args.is_training:
-        print("training for DLF")
+        print(f"training for {args.model_name}")
 
-        
         args.gd_size_low = 64  
         args.w_losses_low = [1, 10]  
         args.metric_low = 'l1'  
 
-        
         args.gd_size_high = 32  
         args.w_losses_high = [1, 10]  
         args.metric_high = 'l1'  
@@ -144,38 +142,46 @@ def _run(args, num_workers=4, is_tune=False, from_sena=False):
         assert len(from_idx) >= 1
 
         model = []
-        model_DLF = DLF(args)
+        # 根据model_name选择模型
+        if args.model_name == 'DLF_IDR':
+            model_DLF = DLF_IDR(args)
+            model_DLF = model_DLF.cuda()
+            model = [model_DLF]
+        else:
+            model_DLF = DLF(args)
 
-        model_distill_homo = getattr(get_distillation_kernel_homo, 'DistillationKernel')(n_classes=1,
-                                                                               hidden_size=
-                                                                               args.dst_feature_dim_nheads[0],
-                                                                               gd_size=args.gd_size_low,
-                                                                               to_idx=to_idx, from_idx=from_idx,
-                                                                               gd_prior=softmax([0, 0, 1, 0, 1, 0], 0.25),
-                                                                               gd_reg=10,
-                                                                               w_losses=args.w_losses_low,
-                                                                               metric=args.metric_low,
-                                                                               alpha=1 / 8,
-                                                                               hyp_params=args)
-
-        model_distill_hetero = getattr(get_distillation_kernel, 'DistillationKernel')(n_classes=1,
+            model_distill_homo = getattr(get_distillation_kernel_homo, 'DistillationKernel')(n_classes=1,
                                                                                    hidden_size=
-                                                                                   args.dst_feature_dim_nheads[0] * 2,
-                                                                                   gd_size=args.gd_size_high,
+                                                                                   args.dst_feature_dim_nheads[0],
+                                                                                   gd_size=args.gd_size_low,
                                                                                    to_idx=to_idx, from_idx=from_idx,
-                                                                                   gd_prior=softmax([0, 0, 1, 0, 1, 1], 0.25),
+                                                                                   gd_prior=softmax([0, 0, 1, 0, 1, 0], 0.25),
                                                                                    gd_reg=10,
-                                                                                   w_losses=args.w_losses_high,
-                                                                                   metric=args.metric_high,
+                                                                                   w_losses=args.w_losses_low,
+                                                                                   metric=args.metric_low,
                                                                                    alpha=1 / 8,
                                                                                    hyp_params=args)
 
-        model_DLF = model_DLF.cuda()
+            model_distill_hetero = getattr(get_distillation_kernel, 'DistillationKernel')(n_classes=1,
+                                                                                       hidden_size=
+                                                                                       args.dst_feature_dim_nheads[0] * 2,
+                                                                                       gd_size=args.gd_size_high,
+                                                                                       to_idx=to_idx, from_idx=from_idx,
+                                                                                       gd_prior=softmax([0, 0, 1, 0, 1, 1], 0.25),
+                                                                                       gd_reg=10,
+                                                                                       w_losses=args.w_losses_high,
+                                                                                       metric=args.metric_high,
+                                                                                       alpha=1 / 8,
+                                                                                       hyp_params=args)
 
-        model = [model_DLF]         
+            model_DLF = model_DLF.cuda()
+            model = [model_DLF]         
     else:
-        print("testing phase for DLF")
-        model = getattr(DLF, 'DLF')(args)
+        print(f"testing phase for {args.model_name}")
+        if args.model_name == 'DLF_IDR':
+            model = DLF_IDR(args)
+        else:
+            model = getattr(DLF, 'DLF')(args)
         model = model.cuda()
 
     trainer = ATIO().getTrain(args)
@@ -183,14 +189,16 @@ def _run(args, num_workers=4, is_tune=False, from_sena=False):
 
     #test
     if args.mode == 'test':
-        model.load_state_dict(torch.load('./pt/DLF'+str(args.dataset_name)+'.pth'),strict=False) 
+        model_prefix = 'DLF_IDR' if args.model_name == 'DLF_IDR' else 'DLF'
+        model.load_state_dict(torch.load('./pt/'+model_prefix+str(args.dataset_name)+'.pth'),strict=False) 
         results = trainer.do_test(model, dataloader['test'], mode="TEST")
         sys.stdout.flush()
         input('[Press Any Key to start another run]')
     #train
     else:
         epoch_results = trainer.do_train(model, dataloader, return_epoch_results=from_sena)
-        model[0].load_state_dict(torch.load('./pt/DLF'+str(args.dataset_name)+'.pth'))
+        model_prefix = 'DLF_IDR' if args.model_name == 'DLF_IDR' else 'DLF'
+        model[0].load_state_dict(torch.load('./pt/'+model_prefix+str(args.dataset_name)+'.pth'))
 
         results = trainer.do_test(model[0], dataloader['test'], mode="TEST")
 
