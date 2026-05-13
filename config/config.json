@@ -8,7 +8,7 @@
         "train_samples": 1284,
         "num_classes": 3,
         "language": "en",
-        "KeyEval": "Loss"
+        "KeyEval": "Corr"
       },
       "unaligned": {
         "featurePath": "MOSI/Processed/unaligned_50.pkl",
@@ -16,7 +16,7 @@
         "train_samples": 1284,
         "num_classes": 3,
         "language": "en",
-        "KeyEval": "Loss"
+        "KeyEval": "Corr"
       }
     },
     "mosei": {
@@ -26,7 +26,7 @@
         "train_samples": 16326,
         "num_classes": 3,
         "language": "en",
-        "KeyEval": "Loss"
+        "KeyEval": "Corr"
       },
       "unaligned": {
         "featurePath": "MOSEI/Processed/unaligned_50.pkl",
@@ -34,7 +34,7 @@
         "train_samples": 16326,
         "num_classes": 3,
         "language": "en",
-        "KeyEval": "Loss"
+        "KeyEval": "Corr"
       }
     }
   },
@@ -122,7 +122,7 @@
       "use_bert": true,
       "use_finetune": true,
       "attn_mask": true,
-      "update_epochs": 5,
+      "update_epochs": 1,
       "idr_num_interaction_layers": 2,
       "idr_num_refine_iters": 1,
       "idr_orth_weight": 0.05
@@ -139,9 +139,9 @@
         "conv1d_kernel_size_v": 5,
         "text_dropout": 0.3,
         "attn_dropout": 0.2,
-        "output_dropout": 0.3,
+        "output_dropout": 0.4,
         "grad_clip": 5.0,
-        "weight_decay": 0.01,
+        "weight_decay": 0.05,
         "transformers": "bert",
         "pretrained": "bert-base-uncased"
       },

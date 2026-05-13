@@ -53,7 +53,7 @@ class LabelSmoothingL1Loss(nn.Module):
 class DLF_IDR():
     def __init__(self, args):
         self.args = args
-        label_smoothing = 0.1 if args.dataset_name == 'mosi' else 0.05
+        label_smoothing = 0.05  # 统一0.05, 回归任务0.1太强(标签偏移0.3)
         self.criterion = LabelSmoothingL1Loss(smoothing=label_smoothing)
         self.metrics = MetricsTop(args.train_mode).getMetics(args.dataset_name)
         self.MSE = MSE()
@@ -118,13 +118,12 @@ class DLF_IDR():
         return scheduler
 
     def _get_orth_weight(self, epoch):
-        """渐进式解耦: 正交正则权重随epoch增长"""
+        """渐进式解耦: 正交正则权重随epoch增长 (从E1开始微弱约束)"""
         orth_base = getattr(self.args, 'idr_orth_weight', 0.05)
-        warmup_epochs = 3
-        if epoch <= warmup_epochs:
-            return 0.0  # 先让特征自由学习
-        elif epoch <= warmup_epochs + 7:
-            return orth_base * (epoch - warmup_epochs) / 7.0  # 线性增加
+        if epoch <= 1:
+            return 0.01  # 从E1就开始微弱正交约束, 防止早期s/c纠缠
+        elif epoch <= 8:
+            return 0.01 + (orth_base - 0.01) * (epoch - 1) / 7.0  # 线性增加
         else:
             return orth_base  # 固定
 
@@ -311,6 +310,11 @@ class DLF_IDR():
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
             cur_valid = val_results[self.args.KeyEval]
             scheduler.step()
+            # P1: gate温度退火: 从1.0逐步降到0.5 (前期柔和, 后期果断)
+            if hasattr(model[0], 'residual_decomposition') and hasattr(model[0].residual_decomposition, 'gate_temperature'):
+                progress = min(1.0, epochs / max(1, max_epochs * 0.8))
+                new_temp = 1.0 - 0.5 * progress  # 1.0 → 0.5
+                model[0].residual_decomposition.gate_temperature.fill_(new_temp)
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
             # save best model

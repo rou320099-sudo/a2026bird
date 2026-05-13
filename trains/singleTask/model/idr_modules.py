@@ -150,28 +150,16 @@ class ResidualDecomposition(nn.Module):
         
         # 门控残差: 从每路模态中减去共享部分
         # gate输入: concat(h_m, c) → 判断"这个模态的这个位置有多少是共享的"
-        self.gate_l = nn.Sequential(
-            nn.Linear(embed_dim * 2, embed_dim),
-            nn.Sigmoid()
-        )
-        self.gate_v = nn.Sequential(
-            nn.Linear(embed_dim * 2, embed_dim),
-            nn.Sigmoid()
-        )
-        self.gate_a = nn.Sequential(
-            nn.Linear(embed_dim * 2, embed_dim),
-            nn.Sigmoid()
-        )
+        # 温度退火: sigmoid(pre_act / τ), τ从1.0退火到0.5, 初期柔和后期果断
+        self.gate_l_linear = nn.Linear(embed_dim * 2, embed_dim)
+        self.gate_v_linear = nn.Linear(embed_dim * 2, embed_dim)
+        self.gate_a_linear = nn.Linear(embed_dim * 2, embed_dim)
         # gate偏置初始化为0.5: 让分解对称, 不偏向s或c
-        nn.init.constant_(self.gate_l[0].bias, 0.5)
-        nn.init.constant_(self.gate_v[0].bias, 0.5)
-        nn.init.constant_(self.gate_a[0].bias, 0.5)
-        
-        # s的跳跃连接权重: s = (1-gate)*h + gate*(h-c) = h - gate⊙c
-        # 上面等价于原始公式, 但我们增加一个可学习缩放让模型自适应
-        self.s_scale_l = nn.Parameter(torch.tensor(1.0))
-        self.s_scale_v = nn.Parameter(torch.tensor(1.0))
-        self.s_scale_a = nn.Parameter(torch.tensor(1.0))
+        nn.init.constant_(self.gate_l_linear.bias, 0.5)
+        nn.init.constant_(self.gate_v_linear.bias, 0.5)
+        nn.init.constant_(self.gate_a_linear.bias, 0.5)
+        # 温度退火buffer: 训练过程中由trainer逐步从1.0降到0.5
+        self.register_buffer('gate_temperature', torch.tensor(1.0))
         
         self.norm_s_l = nn.LayerNorm(embed_dim)
         self.norm_s_v = nn.LayerNorm(embed_dim)
@@ -196,23 +184,22 @@ class ResidualDecomposition(nn.Module):
         
         # Step B: 门控残差提取特有表示
         # gate_m(h_m, c) → 每个维度"有多少是共享的"(0~1)
-        gate_l_val = self.gate_l(torch.cat([h_l, c], dim=-1))  # [S, B, D]
-        gate_v_val = self.gate_v(torch.cat([h_v, c], dim=-1))
-        gate_a_val = self.gate_a(torch.cat([h_a, c], dim=-1))
+        # 温度退火: sigmoid(pre_act / τ), τ从1.0退火到0.5
+        gate_l_val = torch.sigmoid(self.gate_l_linear(torch.cat([h_l, c], dim=-1)) / self.gate_temperature)
+        gate_v_val = torch.sigmoid(self.gate_v_linear(torch.cat([h_v, c], dim=-1)) / self.gate_temperature)
+        gate_a_val = torch.sigmoid(self.gate_a_linear(torch.cat([h_a, c], dim=-1)) / self.gate_temperature)
         
         # s = h - gate ⊙ c (残差 = 原始 - 投影到共享)
-        # 加入可学习缩放因子, 防止信息过度减去导致s信号消失
-        s_l = self.norm_s_l(self.s_scale_l * (h_l - gate_l_val * c))
-        s_v = self.norm_s_v(self.s_scale_v * (h_v - gate_v_val * c))
-        s_a = self.norm_s_a(self.s_scale_a * (h_a - gate_a_val * c))
+        # 去掉s_scale: 让gate直接控制减去量, 梯度直接流到gate, 避免s_scale吸收梯度导致gate学不动
+        s_l = self.norm_s_l(h_l - gate_l_val * c)
+        s_v = self.norm_s_v(h_v - gate_v_val * c)
+        s_a = self.norm_s_a(h_a - gate_a_val * c)
         
         gate_info = {
             'gate_l_mean': gate_l_val.mean().detach(),
             'gate_v_mean': gate_v_val.mean().detach(),
             'gate_a_mean': gate_a_val.mean().detach(),
-            's_scale_l': self.s_scale_l.detach(),
-            's_scale_v': self.s_scale_v.detach(),
-            's_scale_a': self.s_scale_a.detach(),
+            'gate_temperature': self.gate_temperature.detach(),
         }
         
         return s_l, s_v, s_a, c, gate_info
@@ -412,6 +399,9 @@ class AttentionFusion(nn.Module):
         self.norm = nn.LayerNorm(embed_dim * 2)
         self.dropout = dropout
         
+        # P2: c调制s门控 - c的共享知识指导s独有特征的关键维度筛选
+        self.c_modulate = nn.Linear(embed_dim, embed_dim)
+        
         # c辅助预测: D → 1
         self.c_proj = nn.Linear(embed_dim, embed_dim)
         self.c_out = nn.Linear(embed_dim, output_dim)
@@ -443,8 +433,15 @@ class AttentionFusion(nn.Module):
         s_a_pooled = self._attention_pool(s_a, self.attn_pool_a)
         c_pooled = self._attention_pool(c, self.attn_pool_c)
         
-        # 主预测: 拼接+MLP
-        fused = torch.cat([s_l_pooled, s_v_pooled, s_a_pooled, c_pooled], dim=-1)  # [B, 4D]
+        # P2: c调制s - 共享知识指导独有特征的关键维度筛选
+        # c知道"哪些维度是共享的", 用这个信息指导s关注"独有部分的关键维度"
+        c_gate = torch.sigmoid(self.c_modulate(c_pooled))  # [B, D]
+        s_l_gated = s_l_pooled * c_gate
+        s_v_gated = s_v_pooled * c_gate
+        s_a_gated = s_a_pooled * c_gate
+        
+        # 主预测: 拼接+MLP (使用门控后的s)
+        fused = torch.cat([s_l_gated, s_v_gated, s_a_gated, c_pooled], dim=-1)  # [B, 4D]
         fused = F.gelu(self.proj1(fused))
         fused = fused + self.proj2(F.dropout(fused, p=self.dropout, training=self.training))
         fused = self.norm(fused)
@@ -453,8 +450,8 @@ class AttentionFusion(nn.Module):
         # c辅助预测
         logits_c = self.c_out(F.gelu(self.c_proj(c_pooled)))
         
-        # s辅助预测
-        s_cat = torch.cat([s_l_pooled, s_v_pooled, s_a_pooled], dim=-1)
+        # s辅助预测 (使用门控后的s)
+        s_cat = torch.cat([s_l_gated, s_v_gated, s_a_gated], dim=-1)
         logits_s = self.s_out(F.gelu(self.s_proj(s_cat)))
         
         return output, logits_c, logits_s

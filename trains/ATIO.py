@@ -8,7 +8,6 @@ __all__ = ['ATIO']
 class ATIO():
     def __init__(self):
         self.TRAIN_MAP = {
-            'DLF': DLF,
             'DLF_IDR': DLF_IDR,
         }
     
