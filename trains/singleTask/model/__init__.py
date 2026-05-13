@@ -3,6 +3,6 @@ from .idr_modules import (
     CrossModalInteraction,
     ResidualDecomposition,
     IterativeRefinement,
-    AttentionFusion,
+    CrossAttentionFusion,
     orth_regularization,
 )

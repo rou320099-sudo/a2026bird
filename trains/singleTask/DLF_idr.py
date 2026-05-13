@@ -1,20 +1,21 @@
 """
-IDR 训练循环: Interact-Decompose-Refine 的训练逻辑
-=================================================
-与原DLF训练循环对比:
-- 删除VICReg/OT/重构/s_sr/GateEntropy等6项辅助损失
-- 仅保留3项: L_task(main+c+s) + L_orth
-- 删除EMA编码器 (IDR无重构验证)
-- 新增gate值监控 (诊断解耦质量)
-- 新增特征范数/余弦相似度监控 (诊断数据流健康度)
+IDR V3 训练循环: Interact-Decompose-Fuse 的训练逻辑
+=====================================================
+V2→V3关键改进:
+1. Broken Mixup (仅特征混合, 不混标签, 对抗训练式正则)
+2. Gate分离投影 + 差分学习率 (gate用更小lr)
+3. |cos|正交正则 (渐进式)
+4. SWA权重平均 (从E10开始)
+5. Label smoothing = 0.1
 
 损失函数:
 L = 2.0 × L_task(output) + 0.5 × L_task(logits_c) + 0.3 × L_task(logits_s)
-    + orth_weight × L_orth (可选, 渐进式解耦)
+    + orth_weight × L_orth (渐进式, |cos|版)
 """
 
 import logging
 import math
+import copy
 import numpy as np
 import torch
 import torch.nn as nn
@@ -53,20 +54,22 @@ class LabelSmoothingL1Loss(nn.Module):
 class DLF_IDR():
     def __init__(self, args):
         self.args = args
-        label_smoothing = 0.05  # 统一0.05, 回归任务0.1太强(标签偏移0.3)
+        label_smoothing = getattr(args, 'idr_label_smoothing', 0.1)
         self.criterion = LabelSmoothingL1Loss(smoothing=label_smoothing)
         self.metrics = MetricsTop(args.train_mode).getMetics(args.dataset_name)
         self.MSE = MSE()
 
     def _build_optimizer(self, model):
-        """构建差分学习率优化器: BERT低学习率+部分冻结, 其余正常学习率"""
+        """V3: 差分学习率 — 分解层gate用更小lr, 其余正常"""
         bert_lr = getattr(self.args, 'bert_learning_rate', 2e-5)
         base_lr = self.args.learning_rate
+        gate_lr = base_lr * 0.3  # gate需要更小lr做精细调整
         freeze_bert_layers = getattr(self.args, 'freeze_bert_layers', 9)
-        weight_decay = getattr(self.args, 'weight_decay', 0.01)
+        weight_decay = getattr(self.args, 'weight_decay', 0.05)
 
         bert_params = []
-        non_bert_params = []
+        gate_params = []
+        other_params = []
         bert_frozen_count = 0
 
         if hasattr(model, 'text_model') and hasattr(model.text_model, 'model'):
@@ -86,20 +89,24 @@ class DLF_IDR():
                     continue
                 if 'text_model' in name:
                     bert_params.append(param)
+                elif 'gate_bias' in name or 'gate_h_' in name or 'gate_c_' in name:
+                    gate_params.append(param)
                 else:
-                    non_bert_params.append(param)
+                    other_params.append(param)
         else:
-            non_bert_params = list(filter(lambda p: p.requires_grad, model.parameters()))
+            other_params = list(filter(lambda p: p.requires_grad, model.parameters()))
 
         param_groups = [
-            {'params': non_bert_params, 'lr': base_lr, 'weight_decay': weight_decay},
+            {'params': other_params, 'lr': base_lr, 'weight_decay': weight_decay},
+            {'params': gate_params, 'lr': gate_lr, 'weight_decay': weight_decay},
         ]
         if bert_params:
             param_groups.append({'params': bert_params, 'lr': bert_lr, 'weight_decay': 0.01})
 
         optimizer = optim.Adam(param_groups)
-        logger.info(f"IDR优化器: 非BERT参数lr={base_lr}, BERT参数lr={bert_lr}, "
-                    f"冻结BERT层={bert_frozen_count}, 非BERT参数数={len(non_bert_params)}, BERT参数数={len(bert_params)}")
+        logger.info(f"V3优化器: other_lr={base_lr}, gate_lr={gate_lr}, bert_lr={bert_lr}, "
+                    f"冻结BERT层={bert_frozen_count}, other参数={len(other_params)}, "
+                    f"gate参数={len(gate_params)}, BERT参数={len(bert_params)}")
         return optimizer
 
     def _build_scheduler(self, optimizer, dataloader, warmup_epochs=3, total_epochs=50):
@@ -114,29 +121,28 @@ class DLF_IDR():
                 return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
 
         scheduler = LambdaLR(optimizer, lr_lambda=warmup_cosine_decay)
-        logger.info(f"IDR调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
+        logger.info(f"V3调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
         return scheduler
 
     def _get_orth_weight(self, epoch):
-        """渐进式解耦: 正交正则权重随epoch增长 (从E1开始微弱约束)"""
-        orth_base = getattr(self.args, 'idr_orth_weight', 0.05)
-        if epoch <= 1:
-            return 0.01  # 从E1就开始微弱正交约束, 防止早期s/c纠缠
-        elif epoch <= 8:
-            return 0.01 + (orth_base - 0.01) * (epoch - 1) / 7.0  # 线性增加
+        """V3: 渐进式正交 — Stage1(E1-2)不使用, Stage2逐步引入"""
+        orth_base = getattr(self.args, 'idr_orth_weight', 0.1)
+        warmup_epochs = getattr(self.args, 'idr_orth_warmup', 3)
+        if epoch <= warmup_epochs:
+            return 0.0  # Stage1: 不使用正交正则, 让交互先学好
         else:
-            return orth_base  # 固定
+            # Stage2: 线性增长到orth_base
+            progress = min(1.0, (epoch - warmup_epochs) / 5.0)
+            return orth_base * progress
 
     def _compute_diagnostic_metrics(self, output):
         """计算诊断指标: 特征范数、s-c余弦相似度、特征方差"""
         diag = {}
         with torch.no_grad():
-            # 特征范数
             for name in ['s_l', 's_v', 's_a', 'c']:
                 feat = output[name]
                 diag[f'{name}_norm'] = feat.norm(dim=-1).mean().item()
             
-            # s-c余弦相似度 (应接近0表示正交)
             c_norm = nn.functional.normalize(output['c'][-1], dim=-1)
             for s_name in ['s_l', 's_v', 's_a']:
                 cos = nn.functional.cosine_similarity(
@@ -144,7 +150,6 @@ class DLF_IDR():
                 ).mean().item()
                 diag[f'{s_name}_c_cos'] = cos
             
-            # 特征方差 (应>0表示未坍缩)
             for name in ['s_l', 's_v', 's_a', 'c']:
                 feat = output[name]
                 diag[f'{name}_var'] = feat.var().item()
@@ -163,6 +168,18 @@ class DLF_IDR():
         optimizer = self._build_optimizer(model[0])
         max_epochs = self.args.early_stop * 6
         scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
+
+        # V3: SWA设置
+        use_swa = getattr(self.args, 'idr_use_swa', True)
+        swa_start = getattr(self.args, 'idr_swa_start', 10)
+        swa_model = None
+        swa_n = 0
+        if use_swa:
+            swa_model = copy.deepcopy(model[0])
+            swa_model.eval()
+            for p in swa_model.parameters():
+                p.requires_grad = False
+            logger.info(f"V3 SWA: 启用, 从Epoch {swa_start}开始平均")
 
         epochs, best_epoch = 0, 0
         if return_epoch_results:
@@ -213,14 +230,14 @@ class DLF_IDR():
                     output = model[0](text, audio, vision)
 
                     # ========== 任务损失 ==========
+                    # V3: broken Mixup只混合特征不混合标签, 无需特殊处理
                     loss_main = self.criterion(output['output_logit'], labels)
                     loss_c_aux = self.criterion(output['logits_c'], labels)
                     loss_s_aux = self.criterion(output['logits_s'], labels)
 
-                    # 加权: 主输出2.0, c预测0.5, s预测0.3
                     loss_task = 2.0 * loss_main + 0.5 * loss_c_aux + 0.3 * loss_s_aux
 
-                    # ========== 正交正则 (渐进式) ==========
+                    # ========== 正交正则 (V3: |cos|版, 渐进式) ==========
                     orth_loss = output.get('orth_loss', 0)
                     orth_weight = self._get_orth_weight(epochs)
                     orth_val = orth_weight * orth_loss if isinstance(orth_loss, torch.Tensor) else 0
@@ -243,7 +260,7 @@ class DLF_IDR():
                         gate_a_sum += gate_info.get('gate_a_mean', torch.tensor(0.0)).item()
                         gate_count += 1
                     
-                    # 诊断指标 (每10个batch计算一次, 减少开销)
+                    # 诊断指标 (每10个batch计算一次)
                     if gate_count % 10 == 1:
                         diag = self._compute_diagnostic_metrics(output)
                         for k, v in diag.items():
@@ -266,6 +283,14 @@ class DLF_IDR():
                 if not left_epochs:
                     optimizer.step()
 
+            # V3: SWA更新 (在指定epoch后开始平均权重)
+            if use_swa and epochs >= swa_start:
+                with torch.no_grad():
+                    swa_n += 1
+                    alpha = 1.0 / swa_n
+                    for swa_p, model_p in zip(swa_model.parameters(), model[0].parameters()):
+                        swa_p.data.mul_(1.0 - alpha).add_(model_p.data, alpha=alpha)
+
             train_loss = train_loss / len(dataloader['train'])
             pred, true = torch.cat(y_pred), torch.cat(y_true)
             train_results = self.metrics(pred, true)
@@ -273,7 +298,7 @@ class DLF_IDR():
             n_batches = len(dataloader['train'])
             logger.info(
                 f">> Epoch: {epochs} "
-                f"TRAIN-(IDR) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
+                f"TRAIN-(IDR-V3) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
                 f">> total_loss: {round(train_loss, 4)} "
                 f"task: {round(loss_task_sum / n_batches, 4)} "
                 f"main: {round(loss_main_sum / n_batches, 4)} "
@@ -310,11 +335,7 @@ class DLF_IDR():
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
             cur_valid = val_results[self.args.KeyEval]
             scheduler.step()
-            # P1: gate温度退火: 从1.0逐步降到0.5 (前期柔和, 后期果断)
-            if hasattr(model[0], 'residual_decomposition') and hasattr(model[0].residual_decomposition, 'gate_temperature'):
-                progress = min(1.0, epochs / max(1, max_epochs * 0.8))
-                new_temp = 1.0 - 0.5 * progress  # 1.0 → 0.5
-                model[0].residual_decomposition.gate_temperature.fill_(new_temp)
+
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
             # save best model
@@ -323,6 +344,10 @@ class DLF_IDR():
                 best_valid, best_epoch = cur_valid, epochs
                 model_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '.pth'
                 torch.save(model[0].state_dict(), model_save_path)
+                # V3: 也保存SWA模型
+                if use_swa and swa_n > 0:
+                    swa_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '_swa.pth'
+                    torch.save(swa_model.state_dict(), swa_save_path)
 
             if return_epoch_results:
                 train_results["Loss"] = train_loss
@@ -332,6 +357,20 @@ class DLF_IDR():
                 epoch_results['test'].append(test_results)
             # early stop
             if epochs - best_epoch >= self.args.early_stop:
+                # 1) 当前模型测试(已过拟合,仅参考)
+                cur_test_results = self.do_test(model[0], dataloader['test'], mode="CUR-TEST")
+
+                # 2) 加载best保存模型重新测试
+                model_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '.pth'
+                logger.info(f"V3 Early Stop: 加载best保存模型(epoch={best_epoch})重新测试")
+                model[0].load_state_dict(torch.load(model_save_path, map_location=self.args.device, weights_only=True))
+                best_test_results = self.do_test(model[0], dataloader['test'], mode="BEST-TEST")
+
+                # 3) SWA模型测试
+                if use_swa and swa_n > 0:
+                    logger.info(f"V3 SWA: 使用SWA模型(swa_n={swa_n})做最终测试")
+                    swa_test_results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
+
                 return epoch_results if return_epoch_results else None
 
     def do_test(self, model, dataloader, mode="VAL", return_sample_results=False):
@@ -369,7 +408,7 @@ class DLF_IDR():
 
         eval_results = self.metrics(pred, true)
         eval_results["Loss"] = round(eval_loss, 4)
-        logger.info(f"{mode}-(IDR) >> {dict_to_str(eval_results)}")
+        logger.info(f"{mode}-(IDR-V3) >> {dict_to_str(eval_results)}")
 
         if return_sample_results:
             eval_results["Ids"] = ids
