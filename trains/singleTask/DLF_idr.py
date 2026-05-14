@@ -1,14 +1,18 @@
 """
-IDR V6 训练循环: Interact-Decompose-Fuse 的训练逻辑
-====================================================
-V5→V6关键改进:
-1. 逐模态特有预测: logits_l/v/a → 每个s流独立梯度信号, 防止s衰减
-2. Modality Dropout: 训练时随机丢弃A/V (10%), 增强跨模态鲁棒性
-3. SWA起始E5→E10: 排除最差早期epoch
+LCEF 训练循环: Language-Centric Enhancement Fusion
+==================================================
+完全替代 IDR V6 训练逻辑。
+
+核心变化:
+- 去掉逐模态特有损失 (L_l+L_v+L_a) — V6 证明权重过大导致回退
+- 新增解耦重构损失 (recon_loss) — 保证 rel+irr≈h
+- 保留解耦正交损失 (orth_loss) — 保证 rel⊥irr
+- 保留 Broken Mixup + Label Smoothing + output_dropout 正则组合
+- SWA 等权平均, E10 起始
 
 损失函数:
-L = 2.0 × L_main + 0.3 × L_c + 0.2 × L_s + 0.3 × (L_l + L_v + L_a)
-    + orth_weight × L_orth
+L = 2.5*L_main + 0.3*L_aux
+    + orth_weight*L_disen_orth + recon_weight*L_disen_recon
 """
 
 import logging
@@ -58,15 +62,13 @@ class DLF_IDR():
         self.MSE = MSE()
 
     def _build_optimizer(self, model):
-        """V5: 差分学习率 — 标量gate(gate_raw_)用更小lr, 其余正常"""
+        """LCEF: 简化为两组学习率 (无gate参数组)"""
         bert_lr = getattr(self.args, 'bert_learning_rate', 2e-5)
         base_lr = self.args.learning_rate
-        gate_lr = base_lr * 0.3  # gate需要更小lr做精细调整
         freeze_bert_layers = getattr(self.args, 'freeze_bert_layers', 9)
         weight_decay = getattr(self.args, 'weight_decay', 0.05)
 
         bert_params = []
-        gate_params = []
         other_params = []
         bert_frozen_count = 0
 
@@ -87,8 +89,6 @@ class DLF_IDR():
                     continue
                 if 'text_model' in name:
                     bert_params.append(param)
-                elif 'gate_raw_' in name:
-                    gate_params.append(param)
                 else:
                     other_params.append(param)
         else:
@@ -96,19 +96,18 @@ class DLF_IDR():
 
         param_groups = [
             {'params': other_params, 'lr': base_lr, 'weight_decay': weight_decay},
-            {'params': gate_params, 'lr': gate_lr, 'weight_decay': weight_decay},
         ]
         if bert_params:
             param_groups.append({'params': bert_params, 'lr': bert_lr, 'weight_decay': 0.01})
 
         optimizer = optim.Adam(param_groups)
-        logger.info(f"V5优化器: other_lr={base_lr}, gate_lr={gate_lr}, bert_lr={bert_lr}, "
-                    f"冻结BERT层={bert_frozen_count}, other参数={len(other_params)}, "
-                    f"gate参数={len(gate_params)}, BERT参数={len(bert_params)}")
+        logger.info(f"LCEF优化器: base_lr={base_lr}, bert_lr={bert_lr}, "
+                    f"冻结BERT层={bert_frozen_count}, "
+                    f"other参数={len(other_params)}, BERT参数={len(bert_params)}")
         return optimizer
 
     def _build_scheduler(self, optimizer, dataloader, warmup_epochs=3, total_epochs=50):
-        """构建Warmup+CosineDecay调度器"""
+        """Warmup + CosineDecay 调度器"""
         warmup_epochs = 2 if self.args.dataset_name == 'mosei' else 3
 
         def warmup_cosine_decay(epoch):
@@ -119,57 +118,69 @@ class DLF_IDR():
                 return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
 
         scheduler = LambdaLR(optimizer, lr_lambda=warmup_cosine_decay)
-        logger.info(f"V5调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
+        logger.info(f"LCEF调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
         return scheduler
 
     def _get_orth_weight(self, epoch):
-        """V5: 渐进式正交 — Stage1不使用, Stage2逐步引入"""
+        """渐进式正交: 前 warmup_epochs 不使用, 之后线性增长"""
         orth_base = getattr(self.args, 'idr_orth_weight', 0.1)
         warmup_epochs = getattr(self.args, 'idr_orth_warmup', 3)
         if epoch <= warmup_epochs:
-            return 0.0  # Stage1: 不使用正交正则, 让交互先学好
+            return 0.0
         else:
-            # Stage2: 线性增长到orth_base
             progress = min(1.0, (epoch - warmup_epochs) / 5.0)
             return orth_base * progress
 
     def _compute_diagnostic_metrics(self, output):
-        """计算诊断指标: 特征范数、s-c余弦相似度、特征方差"""
+        """诊断指标: rel/irr特征范数、正交余弦、特征方差"""
         diag = {}
         with torch.no_grad():
-            for name in ['s_l', 's_v', 's_a', 'c']:
+            # rel 特征范数 (替代旧 s_norm)
+            for name in ['rel_l', 'rel_v', 'rel_a']:
+                if name in output:
+                    feat = output[name]
+                    diag[f'{name}_norm'] = feat.norm(dim=-1).mean().item()
+
+            # irr 特征范数
+            for name in ['irr_l', 'irr_v', 'irr_a']:
+                if name in output:
+                    feat = output[name]
+                    diag[f'{name}_norm'] = feat.norm(dim=-1).mean().item()
+
+            # h 特征范数 (交互后特征)
+            for name in ['h_l', 'h_v', 'h_a']:
                 feat = output[name]
                 diag[f'{name}_norm'] = feat.norm(dim=-1).mean().item()
-            
-            c_norm = nn.functional.normalize(output['c'][-1], dim=-1)
-            for s_name in ['s_l', 's_v', 's_a']:
-                cos = nn.functional.cosine_similarity(
-                    output[s_name][-1], c_norm, dim=-1
-                ).mean().item()
-                diag[f'{s_name}_c_cos'] = cos
-            
-            for name in ['s_l', 's_v', 's_a', 'c']:
-                feat = output[name]
-                diag[f'{name}_var'] = feat.var().item()
-        
+
+            # rel-irr 余弦相似度 (解耦正交性)
+            for m in ['l', 'v', 'a']:
+                rel = output[f'rel_{m}'][-1]
+                irr = output[f'irr_{m}'][-1]
+                cos = nn.functional.cosine_similarity(rel, irr, dim=-1).mean().item()
+                diag[f'rel_irr_cos_{m}'] = cos
+
+            # 特征方差
+            for name in ['rel_l', 'rel_v', 'rel_a', 'irr_l', 'irr_v', 'irr_a']:
+                if name in output:
+                    feat = output[name]
+                    diag[f'{name}_var'] = feat.var().item()
+
         return diag
 
     def do_train(self, model, dataloader, return_epoch_results=False):
 
-        # 0: DLF_IDR model
         net = []
         net_DLF = model[0]
         net.append(net_DLF)
         model = net
 
-        # 优化器
         optimizer = self._build_optimizer(model[0])
         max_epochs = self.args.early_stop * 6
         scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
 
-        # SWA: 等权平均 (标准SWA, 非EMA)
+        # SWA: 等权平均
         use_swa = getattr(self.args, 'idr_use_swa', True)
-        swa_start = getattr(self.args, 'idr_swa_start', 5)
+        swa_start = getattr(self.args, 'idr_swa_start', 10)
         swa_model = None
         swa_n = 0
         if use_swa:
@@ -197,22 +208,14 @@ class DLF_IDR():
                 mod.train()
 
             train_loss = 0.0
-            loss_task_sum = 0.0
-            loss_orth_sum = 0.0
-            loss_c_aux_sum = 0.0
-            loss_s_aux_sum = 0.0
-            loss_specific_sum = 0.0
             loss_main_sum = 0.0
+            loss_aux_sum = 0.0
+            loss_orth_sum = 0.0
             loss_recon_sum = 0.0
 
-            # gate监控
-            gate_l_sum = 0.0
-            gate_v_sum = 0.0
-            gate_a_sum = 0.0
-            gate_count = 0
-            
             # 诊断指标累加
             diag_sums = {}
+            diag_count = 0
 
             left_epochs = self.args.update_epochs
             with tqdm(dataloader['train']) as td:
@@ -229,54 +232,37 @@ class DLF_IDR():
 
                     output = model[0](text, audio, vision)
 
-                    # ========== 任务损失 ==========
+                    # ========== 任务损失 (LCEF简化版) ==========
                     loss_main = self.criterion(output['output_logit'], labels)
-                    loss_c_aux = self.criterion(output['logits_c'], labels)
-                    loss_s_aux = self.criterion(output['logits_s'], labels)
-                    # V6: 逐模态特有监督 — 每个s流独立的梯度路径, 防止s衰减
-                    loss_l_specific = self.criterion(output['logits_l'], labels)
-                    loss_v_specific = self.criterion(output['logits_v'], labels)
-                    loss_a_specific = self.criterion(output['logits_a'], labels)
-                    loss_specific = loss_l_specific + loss_v_specific + loss_a_specific
+                    loss_aux = self.criterion(output['logits_c'], labels)
 
-                    loss_task = (2.0 * loss_main + 0.3 * loss_c_aux + 0.2 * loss_s_aux
-                                 + 0.3 * loss_specific)
+                    loss_task = 2.5 * loss_main + 0.3 * loss_aux
 
-                    # ========== 正交正则 (|cos|版, 渐进式) ==========
-                    orth_loss = output.get('orth_loss', 0)
+                    # ========== 解耦正交损失 (渐进式) ==========
+                    orth_val_raw = output.get('orth_loss', 0)
                     orth_weight = self._get_orth_weight(epochs)
-                    orth_val = orth_weight * orth_loss if isinstance(orth_loss, torch.Tensor) else 0
+                    orth_val = orth_weight * orth_val_raw if isinstance(orth_val_raw, torch.Tensor) else 0
 
-                    # ========== 重建约束 (V3.1: gate·c + s ≈ h) ==========
-                    recon_loss = output.get('recon_loss', 0)
+                    # ========== 解耦重构损失 ==========
+                    recon_val_raw = output.get('recon_loss', 0)
                     recon_weight = getattr(self.args, 'idr_recon_weight', 0.3)
-                    recon_val = recon_weight * recon_loss if isinstance(recon_loss, torch.Tensor) else 0
+                    recon_val = recon_weight * recon_val_raw if isinstance(recon_val_raw, torch.Tensor) else 0
 
                     # ========== 总损失 ==========
                     combined_loss = loss_task + orth_val + recon_val
 
                     # 监控
-                    loss_task_sum += loss_task.item()
                     loss_main_sum += loss_main.item()
-                    loss_orth_sum += orth_loss.item() if isinstance(orth_loss, torch.Tensor) else 0
-                    loss_c_aux_sum += loss_c_aux.item()
-                    loss_s_aux_sum += loss_s_aux.item()
-                    loss_specific_sum += loss_specific.item()
-                    loss_recon_sum += recon_loss.item() if isinstance(recon_loss, torch.Tensor) else 0
+                    loss_aux_sum += loss_aux.item()
+                    loss_orth_sum += orth_val_raw.item() if isinstance(orth_val_raw, torch.Tensor) else 0
+                    loss_recon_sum += recon_val_raw.item() if isinstance(recon_val_raw, torch.Tensor) else 0
 
-                    # gate监控
-                    gate_info = output.get('gate_info', {})
-                    if gate_info:
-                        gate_l_sum += gate_info.get('gate_l_mean', torch.tensor(0.0)).item()
-                        gate_v_sum += gate_info.get('gate_v_mean', torch.tensor(0.0)).item()
-                        gate_a_sum += gate_info.get('gate_a_mean', torch.tensor(0.0)).item()
-                        gate_count += 1
-                    
                     # 诊断指标 (每10个batch计算一次)
-                    if gate_count % 10 == 1:
+                    if diag_count % 10 == 0:
                         diag = self._compute_diagnostic_metrics(output)
                         for k, v in diag.items():
                             diag_sums[k] = diag_sums.get(k, 0.0) + v
+                    diag_count += 1
 
                     combined_loss.backward()
 
@@ -295,7 +281,7 @@ class DLF_IDR():
                 if not left_epochs:
                     optimizer.step()
 
-            # SWA: 等权平均 swa = (swa*n + model) / (n+1)
+            # SWA: 等权平均
             if use_swa and epochs >= swa_start:
                 with torch.no_grad():
                     swa_n += 1
@@ -309,37 +295,30 @@ class DLF_IDR():
             n_batches = len(dataloader['train'])
             logger.info(
                 f">> Epoch: {epochs} "
-                f"TRAIN-(IDR-V6) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
+                f"TRAIN-(LCEF) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
                 f">> total_loss: {round(train_loss, 4)} "
-                f"task: {round(loss_task_sum / n_batches, 4)} "
                 f"main: {round(loss_main_sum / n_batches, 4)} "
-                f"c_aux: {round(loss_c_aux_sum / n_batches, 4)} "
-                f"s_aux: {round(loss_s_aux_sum / n_batches, 4)} "
-                f"specific: {round(loss_specific_sum / n_batches, 4)} "
-                f"orth(w={round(orth_weight, 4)}): {round(loss_orth_sum / n_batches, 4)} "
+                f"aux: {round(loss_aux_sum / n_batches, 4)} "
+                f"orth(w={round(orth_weight, 4)}): {round(loss_orth_sum / max(1, n_batches), 4)} "
+                f"recon: {round(loss_recon_sum / max(1, n_batches), 4)} "
                 f"{dict_to_str(train_results)}"
             )
 
-            # gate值日志
-            if gate_count > 0:
-                logger.info(
-                    f"   Decompose Gate - l: {round(gate_l_sum / gate_count, 4)} "
-                    f"v: {round(gate_v_sum / gate_count, 4)} "
-                    f"a: {round(gate_a_sum / gate_count, 4)} "
-                    f"(0=特有为主, 1=共享为主)"
-                )
-            
             # 诊断日志 (特征健康度)
             if diag_sums:
-                n_diag = max(1, gate_count // 10)
+                n_diag = max(1, diag_count // 10)
                 diag_avg = {k: round(v / n_diag, 4) for k, v in diag_sums.items()}
                 logger.info(
                     f"   Diagnostics - "
-                    f"s_norm(l/v/a): {diag_avg.get('s_l_norm',0):.2f}/{diag_avg.get('s_v_norm',0):.2f}/{diag_avg.get('s_a_norm',0):.2f} "
-                    f"c_norm: {diag_avg.get('c_norm',0):.2f} "
-                    f"s-c_cos(l/v/a): {diag_avg.get('s_l_c_cos',0):.3f}/{diag_avg.get('s_v_c_cos',0):.3f}/{diag_avg.get('s_a_c_cos',0):.3f} "
-                    f"s_var(l/v/a): {diag_avg.get('s_l_var',0):.4f}/{diag_avg.get('s_v_var',0):.4f}/{diag_avg.get('s_a_var',0):.4f} "
-                    f"c_var: {diag_avg.get('c_var',0):.4f}"
+                    f"rel_norm(l/v/a): {diag_avg.get('rel_l_norm',0):.2f}/{diag_avg.get('rel_v_norm',0):.2f}/{diag_avg.get('rel_a_norm',0):.2f} "
+                    f"irr_norm(l/v/a): {diag_avg.get('irr_l_norm',0):.2f}/{diag_avg.get('irr_v_norm',0):.2f}/{diag_avg.get('irr_a_norm',0):.2f} "
+                    f"h_norm(l/v/a): {diag_avg.get('h_l_norm',0):.2f}/{diag_avg.get('h_v_norm',0):.2f}/{diag_avg.get('h_a_norm',0):.2f} "
+                )
+                logger.info(
+                    f"   Orthogonality - "
+                    f"rel-irr_cos(l/v/a): {diag_avg.get('rel_irr_cos_l',0):.3f}/{diag_avg.get('rel_irr_cos_v',0):.3f}/{diag_avg.get('rel_irr_cos_a',0):.3f} "
+                    f"rel_var: {diag_avg.get('rel_l_var',0):.4f}/{diag_avg.get('rel_v_var',0):.4f}/{diag_avg.get('rel_a_var',0):.4f} "
+                    f"irr_var: {diag_avg.get('irr_l_var',0):.4f}/{diag_avg.get('irr_v_var',0):.4f}/{diag_avg.get('irr_a_var',0):.4f}"
                 )
 
             # validation
@@ -351,13 +330,12 @@ class DLF_IDR():
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
 
-            # save best model (KeyEval指标, 单tracking)
+            # save best model
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
                 model_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '.pth'
                 torch.save(model[0].state_dict(), model_save_path)
-                # 同步保存SWA模型
                 if use_swa and swa_n > 0:
                     swa_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '_swa.pth'
                     torch.save(swa_model.state_dict(), swa_save_path)
@@ -366,14 +344,15 @@ class DLF_IDR():
                 train_results["Loss"] = train_loss
                 epoch_results['train'].append(train_results)
                 epoch_results['valid'].append(val_results)
-                test_results = self.do_test(model, dataloader['test'], mode="TEST")
+                test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
                 epoch_results['test'].append(test_results)
+
             # early stop
             if epochs - best_epoch >= self.args.early_stop:
                 logger.info(f"Early Stop: KeyEval={self.args.KeyEval}, "
                            f"best_epoch={best_epoch}, best_val={best_valid:.4f}")
 
-                # SWA-TEST: 等权平均模型 (唯一结果)
+                # SWA-TEST
                 if use_swa and swa_n > 0:
                     logger.info(f"SWA: swa_n={swa_n} epochs (E{swa_start}-E{epochs}), equal-weight avg")
                     results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
@@ -419,7 +398,7 @@ class DLF_IDR():
 
         eval_results = self.metrics(pred, true)
         eval_results["Loss"] = round(eval_loss, 4)
-        logger.info(f"{mode}-(IDR-V6) >> {dict_to_str(eval_results)}")
+        logger.info(f"{mode}-(LCEF) >> {dict_to_str(eval_results)}")
 
         if return_sample_results:
             eval_results["Ids"] = ids

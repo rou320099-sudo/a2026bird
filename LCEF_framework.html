@@ -1,0 +1,1066 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LCEF 框架可视化 — Language-Centric Enhancement Fusion</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --surface2: #222533;
+    --border: #2a2e3d;
+    --text: #c9d1d9;
+    --text2: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --orange: #d2991d;
+    --red: #f85149;
+    --purple: #a371f7;
+    --cyan: #39d2c0;
+    --pink: #f778ba;
+    --l1: #58a6ff;
+    --l2: #3fb950;
+    --l3: #d2991d;
+    --l4: #a371f7;
+    --l5: #f778ba;
+    --rel: #58a6ff;
+    --irr: #f85149;
+    --forget: #39d2c0;
+  }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body {
+    font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+    overflow-x: hidden;
+  }
+  .container { max-width: 1400px; margin: 0 auto; padding: 20px; }
+
+  /* Header */
+  .header {
+    text-align: center;
+    padding: 48px 20px 32px;
+    background: linear-gradient(135deg, #1a1d27 0%, #1f2740 50%, #1a1d27 100%);
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 32px;
+    position: relative;
+    overflow: hidden;
+  }
+  .header::before {
+    content: '';
+    position: absolute;
+    top: -50%;
+    left: -50%;
+    width: 200%;
+    height: 200%;
+    background: radial-gradient(circle at 30% 50%, rgba(88,166,255,0.06) 0%, transparent 50%),
+                radial-gradient(circle at 70% 50%, rgba(163,113,247,0.06) 0%, transparent 50%);
+    animation: headerGlow 8s ease-in-out infinite;
+  }
+  @keyframes headerGlow {
+    0%, 100% { transform: translate(0,0); }
+    50% { transform: translate(2%,1%); }
+  }
+  .header h1 {
+    font-size: 2.4em;
+    font-weight: 700;
+    background: linear-gradient(135deg, #58a6ff, #a371f7, #f778ba);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    position: relative;
+    letter-spacing: -0.5px;
+  }
+  .header .subtitle {
+    color: var(--text2);
+    font-size: 1.05em;
+    margin-top: 8px;
+    position: relative;
+  }
+  .header .badges {
+    margin-top: 16px;
+    display: flex;
+    gap: 10px;
+    justify-content: center;
+    flex-wrap: wrap;
+    position: relative;
+  }
+  .badge {
+    padding: 4px 14px;
+    border-radius: 20px;
+    font-size: 0.85em;
+    font-weight: 500;
+    border: 1px solid;
+  }
+  .badge-blue  { background: rgba(88,166,255,0.12); border-color: rgba(88,166,255,0.3); color: #58a6ff; }
+  .badge-green { background: rgba(63,185,80,0.12); border-color: rgba(63,185,80,0.3); color: #3fb950; }
+  .badge-purple { background: rgba(163,113,247,0.12); border-color: rgba(163,113,247,0.3); color: #a371f7; }
+  .badge-orange { background: rgba(210,153,29,0.12); border-color: rgba(210,153,29,0.3); color: #d2991d; }
+
+  /* Section */
+  .section { margin-bottom: 40px; }
+  .section-title {
+    font-size: 1.35em;
+    font-weight: 600;
+    margin-bottom: 20px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .section-title .icon { font-size: 1.3em; }
+
+  /* Pipeline Overview */
+  .pipeline-overview {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 24px;
+    background: var(--surface);
+    border-radius: 16px;
+    border: 1px solid var(--border);
+    overflow-x: auto;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .pipeline-block {
+    padding: 16px 20px;
+    border-radius: 12px;
+    text-align: center;
+    min-width: 130px;
+    font-weight: 600;
+    font-size: 0.95em;
+    border: 2px solid;
+    position: relative;
+    transition: transform 0.2s, box-shadow 0.2s;
+    cursor: pointer;
+  }
+  .pipeline-block:hover {
+    transform: translateY(-3px);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+  }
+  .pipeline-block.l1 { background: rgba(88,166,255,0.1); border-color: rgba(88,166,255,0.4); color: var(--l1); }
+  .pipeline-block.l2 { background: rgba(63,185,80,0.1); border-color: rgba(63,185,80,0.4); color: var(--l2); }
+  .pipeline-block.l3 { background: rgba(210,153,29,0.1); border-color: rgba(210,153,29,0.4); color: var(--l3); }
+  .pipeline-block.l4 { background: rgba(163,113,247,0.1); border-color: rgba(163,113,247,0.4); color: var(--l4); }
+  .pipeline-block.l5 { background: rgba(247,120,186,0.1); border-color: rgba(247,120,186,0.4); color: var(--l5); }
+  .pipeline-arrow {
+    font-size: 1.5em;
+    color: var(--text2);
+    flex-shrink: 0;
+  }
+  .pipeline-block .layer-num {
+    font-size: 0.75em;
+    opacity: 0.7;
+    font-weight: 400;
+    display: block;
+  }
+  .pipeline-block .layer-name {
+    font-size: 0.8em;
+    font-weight: 400;
+    opacity: 0.85;
+    margin-top: 2px;
+  }
+
+  /* Detail Cards */
+  .layer-detail {
+    background: var(--surface);
+    border-radius: 16px;
+    border: 1px solid var(--border);
+    margin-bottom: 24px;
+    overflow: hidden;
+  }
+  .layer-detail-header {
+    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.2s;
+  }
+  .layer-detail-header:hover { background: var(--surface2); }
+  .layer-detail-header .layer-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.4em;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .layer-detail-header .layer-info { flex: 1; }
+  .layer-detail-header .layer-info h3 { font-size: 1.1em; margin-bottom: 2px; }
+  .layer-detail-header .layer-info .desc { font-size: 0.85em; color: var(--text2); }
+  .layer-detail-header .layer-params {
+    font-size: 0.85em;
+    color: var(--text2);
+    text-align: right;
+  }
+  .layer-detail-body {
+    padding: 0 24px 20px;
+    display: none;
+    border-top: 1px solid var(--border);
+    padding-top: 20px;
+  }
+  .layer-detail.open .layer-detail-body { display: block; }
+  .layer-detail.open .layer-detail-header { border-bottom: 1px solid var(--border); }
+  .expand-icon { transition: transform 0.2s; font-size: 0.8em; color: var(--text2); }
+  .layer-detail.open .expand-icon { transform: rotate(90deg); }
+
+  .icon-l1 { background: rgba(88,166,255,0.15); color: var(--l1); }
+  .icon-l2 { background: rgba(63,185,80,0.15); color: var(--l2); }
+  .icon-l3 { background: rgba(210,153,29,0.15); color: var(--l3); }
+  .icon-l4 { background: rgba(163,113,247,0.15); color: var(--l4); }
+  .icon-l5 { background: rgba(247,120,186,0.15); color: var(--l5); }
+
+  /* Data flow diagram */
+  .dataflow-grid {
+    display: grid;
+    grid-template-columns: 180px 1fr 180px 1fr 180px 1fr;
+    gap: 6px;
+    align-items: center;
+    font-size: 0.85em;
+    padding: 16px;
+    background: var(--surface2);
+    border-radius: 12px;
+    overflow-x: auto;
+  }
+  .dataflow-mod { text-align: center; font-weight: 600; padding: 8px; border-radius: 8px; }
+  .dataflow-mod.L { background: rgba(88,166,255,0.15); color: #58a6ff; }
+  .dataflow-mod.V { background: rgba(63,185,80,0.15); color: #3fb950; }
+  .dataflow-mod.A { background: rgba(210,153,29,0.15); color: #d2991d; }
+  .dataflow-arrow-cell { text-align: center; color: var(--text2); font-size: 1.2em; }
+  .dataflow-label {
+    grid-column: 1 / -1;
+    text-align: center;
+    font-weight: 600;
+    color: var(--text2);
+    padding: 6px 0;
+    font-size: 0.8em;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+
+  /* Module Grid */
+  .module-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 16px;
+  }
+  .module-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px;
+    transition: border-color 0.2s;
+  }
+  .module-card:hover { border-color: var(--accent); }
+  .module-card h4 { font-size: 1em; margin-bottom: 6px; }
+  .module-card .file-path { font-size: 0.78em; color: var(--text2); margin-bottom: 10px; font-family: 'Consolas', 'Cascadia Code', monospace; }
+  .module-card .ops { font-size: 0.85em; color: var(--text2); }
+  .module-card .ops span { display: inline-block; background: var(--surface2); padding: 2px 8px; border-radius: 4px; margin: 2px; font-family: monospace; font-size: 0.9em; }
+
+  /* Loss Panel */
+  .loss-panel {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 14px;
+  }
+  .loss-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+  }
+  .loss-card .loss-name { font-weight: 600; margin-bottom: 4px; }
+  .loss-card .loss-weight { font-size: 1.4em; font-weight: 700; }
+  .loss-card .loss-desc { font-size: 0.82em; color: var(--text2); margin-top: 6px; }
+  .loss-main { border-left: 3px solid #58a6ff; }
+  .loss-aux  { border-left: 3px solid #a371f7; }
+  .loss-orth { border-left: 3px solid #f85149; }
+  .loss-recon { border-left: 3px solid #3fb950; }
+  .loss-main .loss-weight { color: #58a6ff; }
+  .loss-aux .loss-weight { color: #a371f7; }
+  .loss-orth .loss-weight { color: #f85149; }
+  .loss-recon .loss-weight { color: #3fb950; }
+
+  /* Comparison Table */
+  .cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9em;
+  }
+  .cmp-table th {
+    text-align: left;
+    padding: 10px 14px;
+    background: var(--surface2);
+    border-bottom: 2px solid var(--border);
+    font-weight: 600;
+  }
+  .cmp-table td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .cmp-table .old { color: var(--red); }
+  .cmp-table .new { color: var(--green); }
+  .cmp-table .same { color: var(--text2); }
+
+  /* Training Loop */
+  .train-loop {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 24px;
+    font-family: 'Consolas', 'Cascadia Code', 'Courier New', monospace;
+    font-size: 0.82em;
+    line-height: 1.8;
+    white-space: pre;
+    overflow-x: auto;
+    color: #c9d1d9;
+  }
+  .train-loop .kw { color: #ff7b72; }
+  .train-loop .fn { color: #d2a8ff; }
+  .train-loop .num { color: #79c0ff; }
+  .train-loop .str { color: #a5d6ff; }
+  .train-loop .cmt { color: #8b949e; font-style: italic; }
+  .train-loop .var { color: #ffa657; }
+
+  /* Tabs */
+  .tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 20px;
+    background: var(--surface);
+    border-radius: 10px;
+    padding: 4px;
+    border: 1px solid var(--border);
+  }
+  .tab {
+    padding: 8px 18px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.9em;
+    font-weight: 500;
+    transition: all 0.2s;
+    color: var(--text2);
+    border: none;
+    background: none;
+  }
+  .tab:hover { color: var(--text); background: var(--surface2); }
+  .tab.active { background: var(--accent); color: #fff; }
+  .tab-content { display: none; }
+  .tab-content.active { display: block; }
+
+  /* Innovation cards */
+  .innovation-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 14px;
+  }
+  .innovation-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+  }
+  .innovation-card h4 { margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .innovation-card h4 .dot {
+    width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0;
+  }
+  .innovation-card p { font-size: 0.85em; color: var(--text2); }
+
+  /* Animations */
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.5; }
+  }
+  .pulse { animation: pulse 2s ease-in-out infinite; }
+
+  /* Responsive */
+  @media (max-width: 768px) {
+    .header h1 { font-size: 1.6em; }
+    .pipeline-overview { gap: 4px; padding: 14px; }
+    .pipeline-block { min-width: 90px; padding: 10px 12px; font-size: 0.8em; }
+    .pipeline-arrow { font-size: 1em; }
+    .dataflow-grid { grid-template-columns: 1fr; }
+    .module-grid { grid-template-columns: 1fr; }
+    .loss-panel { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>LCEF — Language-Centric Enhancement Fusion</h1>
+  <div class="subtitle">基于 DLF 非对称语言中心解耦 + CMGA Forget Gate 噪声过滤</div>
+  <div class="badges">
+    <span class="badge badge-blue">5层流水线</span>
+    <span class="badge badge-green">347K 参数</span>
+    <span class="badge badge-purple">MOSI 情感分析</span>
+    <span class="badge badge-orange">替代 IDR V6</span>
+  </div>
+</div>
+
+<div class="container">
+
+<!-- ====== Pipeline Overview ====== -->
+<div class="section">
+  <div class="section-title"><span class="icon">&#9650;</span> 5层数据流水线总览</div>
+  <div class="pipeline-overview">
+    <div class="pipeline-block l1" onclick="document.getElementById('l1').scrollIntoView({behavior:'smooth'});document.getElementById('l1').classList.add('open');">
+      <span class="layer-num">L1</span>特征提取
+      <span class="layer-name">BERT + Conv1d</span>
+    </div>
+    <div class="pipeline-arrow">&#9654;</div>
+    <div class="pipeline-block l2" onclick="document.getElementById('l2').scrollIntoView({behavior:'smooth'});document.getElementById('l2').classList.add('open');">
+      <span class="layer-num">L2</span>语言引导交互
+      <span class="layer-name">+ ForgetGate</span>
+    </div>
+    <div class="pipeline-arrow">&#9654;</div>
+    <div class="pipeline-block l3" onclick="document.getElementById('l3').scrollIntoView({behavior:'smooth'});document.getElementById('l3').classList.add('open');">
+      <span class="layer-num">L3</span>特征解耦
+      <span class="layer-name">FDM rel/irr</span>
+    </div>
+    <div class="pipeline-arrow">&#9654;</div>
+    <div class="pipeline-block l4" onclick="document.getElementById('l4').scrollIntoView({behavior:'smooth'});document.getElementById('l4').classList.add('open');">
+      <span class="layer-num">L4</span>语言中心增强
+      <span class="layer-name">单向引导</span>
+    </div>
+    <div class="pipeline-arrow">&#9654;</div>
+    <div class="pipeline-block l5" onclick="document.getElementById('l5').scrollIntoView({behavior:'smooth'});document.getElementById('l5').classList.add('open');">
+      <span class="layer-num">L5</span>门控融合预测
+      <span class="layer-name">4路拼接</span>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Tab Container ====== -->
+<div class="tabs">
+  <button class="tab active" onclick="switchTab('architecture')">&#9670; 架构详解</button>
+  <button class="tab" onclick="switchTab('modules')">&#9638; 模块清单</button>
+  <button class="tab" onclick="switchTab('training')">&#9881; 训练过程</button>
+  <button class="tab" onclick="switchTab('comparison')">&#8646; IDR V6 vs LCEF</button>
+  <button class="tab" onclick="switchTab('innovations')">&#9733; 核心创新</button>
+</div>
+
+<!-- ====== Tab: Architecture ====== -->
+<div id="tab-architecture" class="tab-content active">
+
+  <!-- L1 -->
+  <div class="layer-detail open" id="l1">
+    <div class="layer-detail-header" onclick="this.parentElement.classList.toggle('open')">
+      <div class="layer-icon icon-l1">L1</div>
+      <div class="layer-info">
+        <h3>特征提取层 Feature Extraction</h3>
+        <div class="desc">BERT 文本编码 + Conv1d 时序投影 — 与 IDR V6 完全相同</div>
+      </div>
+      <div class="layer-params">~192K 参数</div>
+      <div class="expand-icon">&#9654;</div>
+    </div>
+    <div class="layer-detail-body">
+      <div class="dataflow-grid">
+        <div class="dataflow-label">输入</div>
+        <div class="dataflow-mod L">Text<br>[B,50,768]</div>
+        <div class="dataflow-arrow-cell">&#9654;</div>
+        <div class="dataflow-mod V">Video<br>[B,50,20]</div>
+        <div class="dataflow-arrow-cell">&#9654;</div>
+        <div class="dataflow-mod A">Audio<br>[B,50,5]</div>
+        <div class="dataflow-arrow-cell"></div>
+
+        <div class="dataflow-label">操作</div>
+        <div style="text-align:center;color:var(--text2);">BERT<br>&#9660;<br>Conv1d(768&#8594;50, k=5)</div>
+        <div></div>
+        <div style="text-align:center;color:var(--text2);">Conv1d(20&#8594;50, k=5)</div>
+        <div></div>
+        <div style="text-align:center;color:var(--text2);">Conv1d(5&#8594;50, k=5)</div>
+        <div></div>
+
+        <div class="dataflow-label">输出</div>
+        <div class="dataflow-mod L">h_l<br>[46,B,50]</div>
+        <div class="dataflow-arrow-cell">+</div>
+        <div class="dataflow-mod V">h_v<br>[46,B,50]</div>
+        <div class="dataflow-arrow-cell">+</div>
+        <div class="dataflow-mod A">h_a<br>[46,B,50]</div>
+        <div class="dataflow-arrow-cell"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- L2 -->
+  <div class="layer-detail" id="l2">
+    <div class="layer-detail-header" onclick="this.parentElement.classList.toggle('open')">
+      <div class="layer-icon icon-l2">L2</div>
+      <div class="layer-info">
+        <h3>语言引导交互 Language-Guided Interaction + CMGA Forget Gate</h3>
+        <div class="desc">l-self + v&#8592;l + a&#8592;l 交叉注意力 + Forget Gate 噪声过滤 + 共享FFN</div>
+      </div>
+      <div class="layer-params">~51K 参数</div>
+      <div class="expand-icon">&#9654;</div>
+    </div>
+    <div class="layer-detail-body">
+      <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; font-size:0.85em;">
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#58a6ff;margin-bottom:8px;">&#9312; 语言自注意力</div>
+          <div style="color:var(--text2);font-family:monospace;font-size:0.9em;">
+            l_attn = MHA(Q=l, K=l, V=l)<br>
+            h_l = LN(h_l + l_attn)
+          </div>
+        </div>
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#3fb950;margin-bottom:8px;">&#9313; 视觉 &#8592; 语言 + ForgetGate</div>
+          <div style="color:var(--text2);font-family:monospace;font-size:0.9em;">
+            v_attn = MHA(Q=v, K=l, V=l)<br>
+            gate = &#963;(W[v, v_attn] + <span style="color:#39d2c0;">1.0</span>)<br>
+            h_v = LN(h_v + gate &#8857; v_attn)
+          </div>
+        </div>
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#d2991d;margin-bottom:8px;">&#9314; 音频 &#8592; 语言 + ForgetGate</div>
+          <div style="color:var(--text2);font-family:monospace;font-size:0.9em;">
+            a_attn = MHA(Q=a, K=l, V=l)<br>
+            gate = &#963;(W[a, a_attn] + <span style="color:#39d2c0;">1.0</span>)<br>
+            h_a = LN(h_a + gate &#8857; a_attn)
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:12px;text-align:center;color:var(--text2);font-size:0.85em;">
+        &#9315; 共享FFN: 3模态共用同一 FFN(D&#8594;2D&#8594;D) + 各自LayerNorm
+      </div>
+      <div style="margin-top:10px;padding:10px;background:rgba(57,210,192,0.08);border:1px solid rgba(57,210,192,0.2);border-radius:8px;font-size:0.85em;">
+        <span style="color:#39d2c0;font-weight:600;">Forget Gate 关键设计:</span>
+        bias = <span style="color:#39d2c0;">+1.0</span> &#8594; &#963;(1.0) &#8776; 0.73 (初始保留~73%交互信息, 逐步学习过滤~28%噪声)
+      </div>
+    </div>
+  </div>
+
+  <!-- L3 -->
+  <div class="layer-detail" id="l3">
+    <div class="layer-detail-header" onclick="this.parentElement.classList.toggle('open')">
+      <div class="layer-icon icon-l3">L3</div>
+      <div class="layer-info">
+        <h3>特征解耦 Feature Disentanglement (FDM)</h3>
+        <div class="desc">DLF-style 投影分离: rel (语言相关) || irr (无关噪声, 训练后丢弃)</div>
+      </div>
+      <div class="layer-params">~16K 参数</div>
+      <div class="expand-icon">&#9654;</div>
+    </div>
+    <div class="layer-detail-body">
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px;">
+        <div style="background:rgba(88,166,255,0.08);border:1px solid rgba(88,166,255,0.2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#58a6ff;margin-bottom:8px;">Relevant 相关成分 (保留)</div>
+          <div style="font-family:monospace;font-size:0.9em;color:var(--text2);">
+            rel_l = LN(W<sub>rel_l</sub> &#8901; h_l) &nbsp;<span style="color:#58a6ff;">&#8592; eye init</span><br>
+            rel_v = LN(W<sub>rel_v</sub> &#8901; h_v)<br>
+            rel_a = LN(W<sub>rel_a</sub> &#8901; h_a)
+          </div>
+          <div style="margin-top:8px;font-size:0.8em;color:var(--text2);">
+            eye init &#8594; rel &#8776; h 初始成立, 信息不丢失
+          </div>
+        </div>
+        <div style="background:rgba(248,81,73,0.08);border:1px solid rgba(248,81,73,0.2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#f85149;margin-bottom:8px;">Irrelevant 无关成分 (丢弃)</div>
+          <div style="font-family:monospace;font-size:0.9em;color:var(--text2);">
+            irr_l = W<sub>irr_l</sub> &#8901; h_l &nbsp;<span style="color:#f85149;">&#8592; near-zero init</span><br>
+            irr_v = W<sub>irr_v</sub> &#8901; h_v<br>
+            irr_a = W<sub>irr_a</sub> &#8901; h_a
+          </div>
+          <div style="margin-top:8px;font-size:0.8em;color:var(--text2);">
+            xavier_uniform(gain=0.01) &#8594; irr &#8776; 0 初始, 逐步学习捕获噪声
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:12px;padding:10px;background:var(--surface2);border-radius:8px;font-size:0.85em;">
+        <span style="font-weight:600;">约束条件:</span>
+        <span style="margin:0 12px;">&#8869; 正交: |cos(rel_m, irr_m)| &#8594; 0</span>
+        <span style="margin:0 12px;">&#8869; 重构: MSE(rel_m + irr_m, h_m) &#8594; 0</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- L4 -->
+  <div class="layer-detail" id="l4">
+    <div class="layer-detail-header" onclick="this.parentElement.classList.toggle('open')">
+      <div class="layer-icon icon-l4">L4</div>
+      <div class="layer-info">
+        <h3>语言中心增强 Language-Centric Enhancement</h3>
+        <div class="desc">文本自增强 + V/A 被语言单向引导 — 替代 IDR 的 IterativeRefinement</div>
+      </div>
+      <div class="layer-params">~51K 参数</div>
+      <div class="expand-icon">&#9654;</div>
+    </div>
+    <div class="layer-detail-body">
+      <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; font-size:0.85em;">
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#58a6ff;margin-bottom:8px;">&#9312; 文本自增强</div>
+          <div style="font-family:monospace;font-size:0.9em;color:var(--text2);">
+            l_attn = MHA(Q=l_rel, K=l_rel, V=l_rel)<br>
+            l_enh = LN(l_rel + l_attn)<br>
+            l_enh = LN(l_enh + FFN(l_enh))
+          </div>
+        </div>
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#3fb950;margin-bottom:8px;">&#9313; 视觉 &#8592; 语言增强</div>
+          <div style="font-family:monospace;font-size:0.9em;color:var(--text2);">
+            v_attn = MHA(Q=v_rel, <b>KV=l_rel</b>)<br>
+            gate = &#963;(W[v_rel, v_attn] + 1.0)<br>
+            v_enh = LN(v_rel + gate &#8857; v_attn)<br>
+            v_enh = LN(v_enh + FFN(v_enh))
+          </div>
+        </div>
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#d2991d;margin-bottom:8px;">&#9314; 音频 &#8592; 语言增强</div>
+          <div style="font-family:monospace;font-size:0.9em;color:var(--text2);">
+            a_attn = MHA(Q=a_rel, <b>KV=l_rel</b>)<br>
+            gate = &#963;(W[a_rel, a_attn] + 1.0)<br>
+            a_enh = LN(a_rel + gate &#8857; a_attn)<br>
+            a_enh = LN(a_enh + FFN(a_enh))
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:10px;padding:10px;background:rgba(163,113,247,0.08);border:1px solid rgba(163,113,247,0.15);border-radius:8px;font-size:0.85em;">
+        <span style="color:#a371f7;font-weight:600;">核心设计:</span>
+        语言是情感主导模态 — 非文本模态通过 cross-attention 向语言对齐, 而非双向交互
+      </div>
+    </div>
+  </div>
+
+  <!-- L5 -->
+  <div class="layer-detail" id="l5">
+    <div class="layer-detail-header" onclick="this.parentElement.classList.toggle('open')">
+      <div class="layer-icon icon-l5">L5</div>
+      <div class="layer-info">
+        <h3>门控融合预测 GatedFusion</h3>
+        <div class="desc">注意力池化 + 标量门控信息交换 + 4路拼接 MLP — 无逐模态预测头</div>
+      </div>
+      <div class="layer-params">~31K 参数</div>
+      <div class="expand-icon">&#9654;</div>
+    </div>
+    <div class="layer-detail-body">
+      <div style="font-size:0.85em;">
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;margin-bottom:10px;">
+          <div style="font-weight:600;color:#f778ba;margin-bottom:8px;">步骤 1: 注意力池化 [46,B,50] &#8594; [B,50]</div>
+          <div style="font-family:monospace;color:var(--text2);">
+            s_l_p = softmax(W<sub>pool_l</sub> &#8901; s_l) &#8901; s_l &nbsp;|&nbsp;
+            s_v_p = softmax(W<sub>pool_v</sub> &#8901; s_v) &#8901; s_v &nbsp;|&nbsp;
+            s_a_p = softmax(W<sub>pool_a</sub> &#8901; s_a) &#8901; s_a
+          </div>
+        </div>
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;margin-bottom:10px;">
+          <div style="font-weight:600;color:#f778ba;margin-bottom:8px;">步骤 2: 标量门控信息交换 (4路)</div>
+          <div style="font-family:monospace;color:var(--text2);">
+            s_mean = (s_l_p + s_v_p + s_a_p) / 3<br>
+            s_l_enh = s_l_p + gate_l &#8901; s_mean &nbsp;&#8592; gate_l = &#963;(W[s_l_p, s_mean])<br>
+            s_v_enh = s_v_p + gate_v &#8901; s_mean &nbsp;&#8592; gate_v = &#963;(W[s_v_p, s_mean])<br>
+            s_a_enh = s_a_p + gate_a &#8901; s_mean &nbsp;&#8592; gate_a = &#963;(W[s_a_p, s_mean])<br>
+            s_c_enh = s_mean + gate_c &#8901; s_mean &nbsp;&#8592; gate_c = &#963;(W[s_mean, s_mean])
+          </div>
+        </div>
+        <div style="background:var(--surface2);border-radius:10px;padding:14px;">
+          <div style="font-weight:600;color:#f778ba;margin-bottom:8px;">步骤 3: 4路拼接 &#8594; MLP 预测</div>
+          <div style="font-family:monospace;color:var(--text2);">
+            fused = [s_l_enh || s_v_enh || s_a_enh || s_c_enh] &nbsp;<span style="color:#8b949e;">[B, 200]</span><br>
+            output = Linear<sub>200&#8594;100</sub> &#8594; GELU &#8594; Dropout &#8594; LN &#8594; Linear<sub>100&#8594;1</sub><br>
+            <br>
+            aux = Linear<sub>200&#8594;50</sub> &#8594; GELU &#8594; Linear<sub>50&#8594;1</sub> &nbsp;<span style="color:#8b949e;">辅助预测</span>
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:10px;padding:10px;background:rgba(248,81,73,0.08);border:1px solid rgba(248,81,73,0.2);border-radius:8px;font-size:0.85em;">
+        <span style="color:#f85149;font-weight:600;">V6 教训:</span>
+        已移除逐模态预测头 (logits_l/v/a) — V6 证明 specific_loss &#8776; 3&#215; main 导致 acc_2/Corr 回退
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Tab: Modules ====== -->
+<div id="tab-modules" class="tab-content">
+  <div class="module-grid">
+    <div class="module-card">
+      <h4 style="color:#58a6ff;">LanguageGuidedInteraction</h4>
+      <div class="file-path">trains/singleTask/model/idr_modules.py</div>
+      <div class="ops">
+        <span>MultiheadAttention x3</span>
+        <span>ForgetGate x2</span>
+        <span>LayerNorm x6</span>
+        <span>SharedFFN</span>
+        <span>GELU</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        语言引导跨模态交互, CMGA Forget Gate 过滤~28% 无效交互信息
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#d2991d;">FeatureDisentanglement</h4>
+      <div class="file-path">trains/singleTask/model/idr_modules.py</div>
+      <div class="ops">
+        <span>Linear x6</span>
+        <span>LayerNorm x3</span>
+        <span>eye init</span>
+        <span>xavier(gain=0.01)</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        DLF-style 投影解耦, 分离 Relevant(语言相关) 与 Irrelevant(无关噪声)
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#a371f7;">LanguageCentricEnhancement</h4>
+      <div class="file-path">trains/singleTask/model/idr_modules.py</div>
+      <div class="ops">
+        <span>MultiheadAttention x3</span>
+        <span>ForgetGate x2</span>
+        <span>LayerNorm x6</span>
+        <span>SharedFFN</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        语言中心单向增强, 文本自精炼 + V/A 被语言引导 (替代 IterativeRefinement)
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#f778ba;">GatedFusion</h4>
+      <div class="file-path">trains/singleTask/model/idr_modules.py</div>
+      <div class="ops">
+        <span>attn_pool x3</span>
+        <span>scalar_gate x4</span>
+        <span>MLP(200&#8594;100&#8594;1)</span>
+        <span>aux MLP</span>
+        <span>LayerNorm</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        简化版门控融合, 注意力池化 + 标量门控信息交换 + 4路拼接预测
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#3fb950;">disen_orth_loss</h4>
+      <div class="file-path">trains/singleTask/model/idr_modules.py</div>
+      <div class="ops">
+        <span>|cos(rel, irr)|</span>
+        <span>last-frame</span>
+        <span>3-modality avg</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        解耦正交约束: 强制 rel &#8869; irr, 使用绝对值处理负相关
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#39d2c0;">disen_recon_loss</h4>
+      <div class="file-path">trains/singleTask/model/idr_modules.py</div>
+      <div class="ops">
+        <span>MSE(rel+irr, h)</span>
+        <span>3-modality avg</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        解耦重构约束: 保证分解不丢失信息, 初始时 rel+irr &#8776; h 天然成立
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#58a6ff;">DLF_IDR (模型主体)</h4>
+      <div class="file-path">trains/singleTask/model/DLF_idr.py</div>
+      <div class="ops">
+        <span>L1: proj_l/v/a</span>
+        <span>L2: cross_modal_interaction</span>
+        <span>L3: feature_disentanglement</span>
+        <span>L4: language_centric_enhancement</span>
+        <span>L5: gated_fusion</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        顶层模型, 组装5层流水线 + Modality Dropout + Broken Mixup
+      </div>
+    </div>
+    <div class="module-card">
+      <h4 style="color:#d2991d;">DLF_IDR (训练器)</h4>
+      <div class="file-path">trains/singleTask/DLF_idr.py</div>
+      <div class="ops">
+        <span>optimizer</span>
+        <span>scheduler</span>
+        <span>SWA</span>
+        <span>diagnostics</span>
+        <span>early stop</span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82em;color:var(--text2);">
+        训练循环: 损失计算 + 梯度裁剪 + SWA等权平均 + 特征诊断日志
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Tab: Training ====== -->
+<div id="tab-training" class="tab-content">
+
+  <div class="section">
+    <div class="section-title"><span class="icon">&#9312;</span> 损失函数组成</div>
+    <div class="loss-panel">
+      <div class="loss-card loss-main">
+        <div class="loss-name">L_main — 主预测损失</div>
+        <div class="loss-weight">2.0</div>
+        <div class="loss-desc">LabelSmoothingL1Loss(output_logit, labels)<br>smoothing=0.1, 核心监督信号</div>
+      </div>
+      <div class="loss-card loss-aux">
+        <div class="loss-name">L_aux — 辅助预测损失</div>
+        <div class="loss-weight">0.3</div>
+        <div class="loss-desc">LabelSmoothingL1Loss(logits_aux, labels)<br>轻量辅助梯度, 不含逐模态头</div>
+      </div>
+      <div class="loss-card loss-orth">
+        <div class="loss-name">L_disen_orth — 解耦正交损失</div>
+        <div class="loss-weight">0.1 (渐进)</div>
+        <div class="loss-desc">|cos(rel_m, irr_m)| → 0<br>前3 epochs = 0, 之后线性增长至 max</div>
+      </div>
+      <div class="loss-card loss-recon">
+        <div class="loss-name">L_disen_recon — 解耦重构损失</div>
+        <div class="loss-weight">0.5</div>
+        <div class="loss-desc">MSE(rel_m + irr_m, h_m) → 0<br>保证分解不丢失信息, 权重从V6的0.3提升</div>
+      </div>
+    </div>
+    <div style="margin-top:16px;padding:14px;background:var(--surface);border:1px solid var(--border);border-radius:12px;text-align:center;font-family:monospace;font-size:1.05em;">
+      <span style="color:#ff7b72;">L_total</span> =
+      <span style="color:#79c0ff;">2.0</span> * L_main +
+      <span style="color:#79c0ff;">0.3</span> * L_aux +
+      <span style="color:#79c0ff;">orth_weight(t)</span> * L_disen_orth +
+      <span style="color:#79c0ff;">0.5</span> * L_disen_recon
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-title"><span class="icon">&#9313;</span> 训练循环伪代码</div>
+    <div class="train-loop">
+<span class="cmt"># ===== 初始化 =====</span>
+optimizer = Adam([other_params(lr=<span class="num">1e-4</span>), bert_params(lr=<span class="num">1.5e-5</span>)])
+scheduler = WarmupCosineDecay(warmup=<span class="num">3</span>, total=<span class="num">48</span>)
+swa_model = deepcopy(model)  <span class="cmt"># SWA 等权平均, E10起始</span>
+best_valid = <span class="num">0</span>
+
+<span class="cmt"># ===== Epoch 循环 =====</span>
+<span class="kw">for</span> epoch <span class="kw">in</span> <span class="num">1</span>..max_epochs:
+
+    <span class="cmt"># --- 训练阶段 ---</span>
+    model.<span class="fn">train</span>()
+    <span class="kw">for</span> batch <span class="kw">in</span> train_loader:
+        text, audio, vision, labels = batch
+
+        <span class="cmt"># L1&#8594;L2&#8594;L3&#8594;L4&#8594;L5 前向传播</span>
+        output = <span class="fn">model</span>(text, audio, vision)
+
+        <span class="cmt"># 损失计算 (无逐模态特有损失)</span>
+        loss_main = <span class="fn">criterion</span>(output.output_logit, labels)  <span class="cmt"># L1 with smoothing=0.1</span>
+        loss_aux  = <span class="fn">criterion</span>(output.logits_c, labels)
+        orth_val  = <span class="fn">orth_weight</span>(epoch) * output.orth_loss     <span class="cmt"># 渐进式 0&#8594;0.1</span>
+        recon_val = <span class="num">0.5</span> * output.recon_loss
+
+        total = <span class="num">2.0</span>*loss_main + <span class="num">0.3</span>*loss_aux + orth_val + recon_val
+        total.<span class="fn">backward</span>()
+
+        <span class="cmt"># 梯度裁剪 + 参数更新</span>
+        <span class="fn">clip_grad_norm_</span>(params, <span class="num">5.0</span>)
+        optimizer.<span class="fn">step</span>()
+
+    <span class="cmt"># --- SWA 更新 (Epoch &#8805; 10) ---</span>
+    <span class="kw">if</span> epoch >= <span class="num">10</span>:
+        <span class="kw">for</span> swa_p, model_p <span class="kw">in</span> <span class="fn">zip</span>(swa_model.params, model.params):
+            swa_p = (swa_n * swa_p + model_p) / (swa_n + <span class="num">1</span>)
+
+    <span class="cmt"># --- 诊断日志 ---</span>
+    <span class="fn">log</span>(rel_norm[l/v/a], irr_norm[l/v/a], rel_irr_cos[l/v/a])
+
+    <span class="cmt"># --- 验证 + Early Stop ---</span>
+    val_score = <span class="fn">validate</span>(model, valid_loader)
+    <span class="kw">if</span> val_score > best_valid:
+        <span class="fn">save</span>(model)  <span class="cmt"># 保存最佳模型 + SWA模型</span>
+        best_valid = val_score
+
+    <span class="kw">if</span> epoch - best_epoch >= <span class="num">8</span>:
+        <span class="kw">break</span>  <span class="cmt"># Early Stop</span>
+
+<span class="cmt"># ===== SWA-TEST =====</span>
+swa_results = <span class="fn">test</span>(swa_model, test_loader)
+<span class="kw">return</span> swa_results  <span class="cmt"># acc_7, acc_5, acc_2, F1, Corr, MAE</span>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-title"><span class="icon">&#9314;</span> 正则化策略</div>
+    <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:14px; font-size:0.85em;">
+      <div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px;text-align:center;">
+        <div style="font-weight:600;color:#d2991d;">Broken Mixup</div>
+        <div style="color:var(--text2);margin-top:6px;">&#945; = 0.2<br>仅混合特征, 不混合标签<br>等价对抗训练正则</div>
+      </div>
+      <div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px;text-align:center;">
+        <div style="font-weight:600;color:#58a6ff;">Label Smoothing</div>
+        <div style="color:var(--text2);margin-top:6px;">smoothing = 0.1<br>回归目标软化<br>防止过拟合</div>
+      </div>
+      <div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px;text-align:center;">
+        <div style="font-weight:600;color:#3fb950;">Modality Dropout</div>
+        <div style="color:var(--text2);margin-top:6px;">p = 0.25<br>独立随机丢弃 A/V<br>缺失鲁棒性 + 正则</div>
+      </div>
+      <div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px;text-align:center;">
+        <div style="font-weight:600;color:#a371f7;">SWA + Output Dropout</div>
+        <div style="color:var(--text2);margin-top:6px;">SWA: 等权 E10起<br>Dropout: 0.5<br>推理稳定性</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====== Tab: Comparison ====== -->
+<div id="tab-comparison" class="tab-content">
+  <div style="overflow-x:auto;">
+    <table class="cmp-table">
+      <thead>
+        <tr>
+          <th>维度</th>
+          <th>IDR V6</th>
+          <th>LCEF</th>
+          <th>变化</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>核心范式</b></td>
+          <td class="old">残差分解 s = h - gate*c</td>
+          <td class="new">投影解耦 rel=W_rel*h, irr=W_irr*h</td>
+          <td>结构性改变</td>
+        </tr>
+        <tr>
+          <td><b>Gate 机制</b></td>
+          <td class="old">标量 gate (3参数, 冻结 0.269&#8594;0.280)</td>
+          <td class="new">CMGA Forget Gate (element-wise, bias=+1.0)</td>
+          <td>从标量升级为向量门控</td>
+        </tr>
+        <tr>
+          <td><b>无关成分处理</b></td>
+          <td class="old">s 必须保留 (用于预测)</td>
+          <td class="new">irr 主动丢弃, rel 用于下游</td>
+          <td>理念反转</td>
+        </tr>
+        <tr>
+          <td><b>交互层</b></td>
+          <td class="same">l-self + v&#8592;l + a&#8592;l + 共享FFN</td>
+          <td class="new">同左 + <b>Forget Gate</b> 过滤噪声交互</td>
+          <td>+Forget Gate</td>
+        </tr>
+        <tr>
+          <td><b>L3 层</b></td>
+          <td class="old">ResidualDecomposition (SharedExtractor+gate)</td>
+          <td class="new">FeatureDisentanglement (投影分离 rel|irr)</td>
+          <td>完全替换</td>
+        </tr>
+        <tr>
+          <td><b>L4 层</b></td>
+          <td class="old">IterativeRefinement (默认禁用)</td>
+          <td class="new">LanguageCentricEnhancement (语言引导增强)</td>
+          <td>从禁用变为启用</td>
+        </tr>
+        <tr>
+          <td><b>增强方向</b></td>
+          <td class="old">s&#8596;c 双向门控</td>
+          <td class="new">语言 &#8594; 非语言 单向引导</td>
+          <td>双向&#8594;单向</td>
+        </tr>
+        <tr>
+          <td><b>预测头</b></td>
+          <td class="old">6个: main + c_aux + s_aux + logits_l/v/a</td>
+          <td class="new">2个: main + aux</td>
+          <td>-4个预测头</td>
+        </tr>
+        <tr>
+          <td><b>模态丢弃</b></td>
+          <td class="old">p = 0.1</td>
+          <td class="new">p = 0.25 (知识库推荐)</td>
+          <td>+0.15</td>
+        </tr>
+        <tr>
+          <td><b>重构损失权重</b></td>
+          <td class="old">0.3 (但恒为0 — 残差使h=s+c自动满足)</td>
+          <td class="new">0.5 (有效约束 — 投影分解需显式保证)</td>
+          <td>+0.2</td>
+        </tr>
+        <tr>
+          <td><b>正交损失</b></td>
+          <td class="old">|cos(s, c)| 取序列首帧</td>
+          <td class="new">|cos(rel, irr)| 取序列末帧</td>
+          <td>概念对应</td>
+        </tr>
+        <tr>
+          <td><b>总参数量</b></td>
+          <td class="old">~298K</td>
+          <td class="new">~348K</td>
+          <td>+50K</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ====== Tab: Innovations ====== -->
+<div id="tab-innovations" class="tab-content">
+  <div class="innovation-grid">
+    <div class="innovation-card">
+      <h4><span class="dot" style="background:#58a6ff;"></span> 1. 非对称语言中心解耦</h4>
+      <p>
+        来源: DLF (AAAI 2025)。以文本为情感锚点, 非文本模态分离"服务语言情感判断"的相关成分 (rel) 与无关噪声 (irr)。
+        irr 成分在训练后主动丢弃, 不参与下游预测。
+        <br><br>
+        <b>vs IDR:</b> 残差分解 s+c=h 中 s/c 同等地位, 但 s 才是预测所需。LCEF 显式建模这种不对称性。
+      </p>
+    </div>
+    <div class="innovation-card">
+      <h4><span class="dot" style="background:#39d2c0;"></span> 2. CMGA Forget Gate 噪声过滤</h4>
+      <p>
+        来源: CMGA (COLING 2022)。在每次跨模态交互后插入 element-wise forget gate,
+        以正偏置 (+1.0) 初始化确保训练初期保留大部分交互信息, 逐步学习过滤 ~28% 无效信号。
+        <br><br>
+        <b>关键:</b> bias=+1.0 使初始 gate&#8776;0.73, 避免 IDR 标量 gate 冻结 (0.269&#8594;0.280, 仅变 0.011) 的问题。
+      </p>
+    </div>
+    <div class="innovation-card">
+      <h4><span class="dot" style="background:#d2991d;"></span> 3. 投影解耦替代残差分解</h4>
+      <p>
+        IDR 残差范式 s = h - gate*c 的结构性缺陷: c 随训练增强 &#8594; s 范数自然衰减 (-24.1%)。
+        LCEF 改用可学习投影 rel_m = W_rel*h_m, 初始化为近恒等映射 (eye init),
+        irr 初始化为近零 (xavier, gain=0.01), 训练初期天然满足 rel+irr&#8776;h。
+      </p>
+    </div>
+    <div class="innovation-card">
+      <h4><span class="dot" style="background:#a371f7;"></span> 4. 语言中心单向增强</h4>
+      <p>
+        语言是情感分析的主导模态。LCEF 的 L4 层采用单向引导:
+        V/A 通过 CrossAttn(Q=V/A, KV=Language) 向语言对齐, 而非双向交互。
+        这避免了 IDR IterativeRefinement 中 s&#8596;c 双向门控带来的信息混乱。
+      </p>
+    </div>
+    <div class="innovation-card">
+      <h4><span class="dot" style="background:#f778ba;"></span> 5. 移除逐模态监督</h4>
+      <p>
+        V6 教训: logits_l/v/a 三个逐模态特有损失的权重合计 0.9, 其中 specific_loss&#8776;3&#215;main_loss,
+        导致 acc_2/Corr 系统性回退。LCEF 仅保留 1 个轻量辅助预测头 (aux),
+        确保主损失始终占主导地位。
+      </p>
+    </div>
+    <div class="innovation-card">
+      <h4><span class="dot" style="background:#3fb950;"></span> 6. 初始状态对齐</h4>
+      <p>
+        通过精心设计的初始化策略, LCEF 在训练开始时就满足核心约束:
+        rel&#8776;h (eye init), irr&#8776;0 (near-zero init), 因此 rel+irr&#8776;h 天然成立。
+        训练过程中逐步学习有意义的 rel/irr 分离, 避免了 IDR 冷启动期的梯度混乱。
+      </p>
+    </div>
+  </div>
+</div>
+
+</div><!-- container -->
+
+<script>
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.querySelector(`.tab[onclick*="${name}"]`).classList.add('active');
+  document.getElementById('tab-' + name).classList.add('active');
+}
+</script>
+
+</body>
+</html>
