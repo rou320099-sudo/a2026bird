@@ -1,6 +1,6 @@
 """
-IDR模型验证脚本: 测试前向传播、参数统计、梯度流
-适配新版idr_modules (CrossModalInteraction多层, AttentionFusion等)
+IDR V5 模型验证脚本: 测试前向传播、参数统计、梯度流
+适配V5模块: LanguageGuidedInteraction, ResidualDecomposition(标量gate), GatedFusion
 """
 import sys
 import os
@@ -12,7 +12,7 @@ from collections import OrderedDict
 
 
 def create_mock_args():
-    """创建模拟参数对象"""
+    """创建模拟参数对象 (V5)"""
     args = OrderedDict()
     args['use_bert'] = False  # 不加载BERT (测试环境无预训练权重)
     args['use_finetune'] = False
@@ -27,10 +27,12 @@ def create_mock_args():
     args['conv1d_kernel_size_v'] = 5
     args['text_dropout'] = 0.3
     args['attn_dropout'] = 0.2
-    args['output_dropout'] = 0.3
-    args['idr_num_interaction_layers'] = 2
-    args['idr_num_refine_iters'] = 1
-    args['idr_orth_weight'] = 0.05
+    args['output_dropout'] = 0.5
+    args['idr_num_interaction_layers'] = 1
+    args['idr_num_refine_iters'] = 0  # V5默认禁用精炼
+    args['idr_orth_weight'] = 0.1
+    args['idr_gate_bias'] = -1.0  # V5: 标量gate初始值
+    args['idr_recon_weight'] = 0.3
     return args
 
 
@@ -50,7 +52,7 @@ def count_parameters(model):
 def test_forward_pass():
     """测试前向传播"""
     print("=" * 60)
-    print("IDR 模型前向传播测试 (优化版)")
+    print("IDR V5 模型前向传播测试")
     print("=" * 60)
     
     args = Args(create_mock_args())
@@ -125,7 +127,7 @@ def test_forward_pass():
 def test_backward_pass():
     """测试反向传播和梯度流"""
     print("\n" + "=" * 60)
-    print("IDR 模型反向传播测试 (优化版)")
+    print("IDR V5 模型反向传播测试")
     print("=" * 60)
     
     args = Args(create_mock_args())
@@ -143,9 +145,9 @@ def test_backward_pass():
     
     # 模拟训练损失
     loss = (nn.functional.l1_loss(output['output_logit'], labels) * 2.0
-            + nn.functional.l1_loss(output['logits_c'], labels) * 0.5
-            + nn.functional.l1_loss(output['logits_s'], labels) * 0.3
-            + 0.05 * output['orth_loss'])
+            + nn.functional.l1_loss(output['logits_c'], labels) * 0.3
+            + nn.functional.l1_loss(output['logits_s'], labels) * 0.2
+            + 0.1 * output['orth_loss'])
     
     loss.backward()
     
@@ -190,7 +192,7 @@ def test_backward_pass():
 def test_data_flow():
     """测试数据流的维度变化"""
     print("\n" + "=" * 60)
-    print("IDR 数据流维度跟踪 (优化版)")
+    print("IDR V5 数据流维度跟踪")
     print("=" * 60)
     
     args = Args(create_mock_args())
@@ -224,39 +226,39 @@ def test_data_flow():
     
     # L2
     h_l, h_v, h_a = model.cross_modal_interaction(h_l, h_v, h_a)
-    print(f"\nL2 跨模态交互 (2层):")
+    print(f"\nL2 语言引导交互 (V5 B2):")
     print(f"  输入: h_l[{S_out},{B},{D}], h_v[{S_out},{B},{D}], h_a[{S_out},{B},{D}]")
-    print(f"  每层: 拼接[3×{S_out},{B},{D}] → 全交叉注意力 → 分离 → FFN")
+    print(f"  每层: l-self + v←l + a←l + 共享FFN")
     print(f"  输出: h_l'[{S_out},{B},{D}], h_v'[{S_out},{B},{D}], h_a'[{S_out},{B},{D}]")
     
     # L3
-    s_l, s_v, s_a, c, gate_info = model.residual_decomposition(h_l, h_v, h_a)
-    print(f"\nL3 残差分解:")
+    s_l, s_v, s_a, c, gate_info, recon_loss = model.residual_decomposition(h_l, h_v, h_a)
+    print(f"\nL3 残差分解 (V5 B1: 标量gate, 无LayerNorm):")
     print(f"  输入: h_l', h_v', h_a' [{S_out},{B},{D}]")
     print(f"  共享查询: mean(h_l',h_v',h_a') → proj → [{S_out},{B},{D}]")
     print(f"  KV: concat(h_l',h_v',h_a') → [{3*S_out},{B},{D}]")
     print(f"  输出: c[{S_out},{B},{D}], s_l[{S_out},{B},{D}], s_v[{S_out},{B},{D}], s_a[{S_out},{B},{D}]")
-    print(f"  Gate: gate_l={gate_info['gate_l_mean']:.4f}, gate_v={gate_info['gate_v_mean']:.4f}, gate_a={gate_info['gate_a_mean']:.4f}")
-    print(f"  Scale: s_scale_l={gate_info['s_scale_l']:.4f}, s_scale_v={gate_info['s_scale_v']:.4f}, s_scale_a={gate_info['s_scale_a']:.4f}")
+    print(f"  Gate(标量): gate_l={gate_info['gate_l_mean']:.4f}, gate_v={gate_info['gate_v_mean']:.4f}, gate_a={gate_info['gate_a_mean']:.4f}")
+    print(f"  recon_loss(恒为0): {recon_loss.item():.6f}")
     
     # L4
     s_l, s_v, s_a, c, refine_info = model.iterative_refinement(s_l, s_v, s_a, c)
-    print(f"\nL4 迭代精炼 (1轮):")
-    print(f"  s_v ← GatedCrossAttn(s_v, s_l)")
-    print(f"  s_a ← GatedCrossAttn(s_a, s_l)")
-    print(f"  s_l ← SelfAttn(s_l) + FFN")
-    print(f"  c ← SelfAttn(c) + FFN")
-    print(f"  重新分解: h=s+c, s'=h-gate⊙c")
-    print(f"  残差跳跃: s* = s' + α·s_orig")
-    print(f"  输出: s_l*, s_v*, s_a*, c* [{S_out},{B},{D}]")
+    print(f"\nL4 迭代精炼 (num_iters={model.iterative_refinement.num_iters}):")
+    if model.iterative_refinement.num_iters > 0:
+        print(f"  s_v ← GatedCrossAttn(s_v, s_l)")
+        print(f"  s_a ← GatedCrossAttn(s_a, s_l)")
+        print(f"  输出: s*, c* [{S_out},{B},{D}]")
+    else:
+        print(f"  已禁用, 跳过")
     
     # L5
     output_logit, logits_c, logits_s = model.attention_fusion(s_l, s_v, s_a, c)
-    print(f"\nL5 注意力加权融合:")
+    print(f"\nL5 门控融合 (V5 B3):")
     print(f"  注意力池化: s_l/v/a/c [{S_out},{B},{D}] → [B,{D}]")
+    print(f"  s<->c门控交换: 标量gate控制共享<->特有信息流")
     print(f"  拼接: [{B},{4*D}] → MLP → output_logit[{B},1]")
-    print(f"  c辅助: c_pooled[{B},{D}] → MLP → logits_c[{B},1]")
-    print(f"  s辅助: concat(s_l,v,a)_pooled[{B},{3*D}] → MLP → logits_s[{B},1]")
+    print(f"  c辅助: [{B},{D}] → logits_c[{B},1]")
+    print(f"  s辅助: [{B},{3*D}] → logits_s[{B},1]")
     
     print(f"\n--- 数据流验证完成 ---")
     print(f"  [OK] 所有维度正确, 数据流无断裂")
@@ -269,7 +271,7 @@ if __name__ == '__main__':
         test_backward_pass()
         test_data_flow()
         print("\n" + "=" * 60)
-        print("所有测试通过! IDR框架(优化版)可正常运行")
+        print("所有测试通过! IDR V5框架可正常运行")
         print("=" * 60)
     except Exception as e:
         print(f"\n测试失败: {e}")

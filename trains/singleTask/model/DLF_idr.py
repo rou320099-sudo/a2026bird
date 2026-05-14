@@ -1,18 +1,16 @@
 """
-IDR V3: Interact-Decompose-Fuse 架构
+IDR V5: Interact-Decompose-Fuse 架构
 =====================================
-V2→V3关键改进:
-1. Gate分离投影: W_h·h + W_c·c + bias (V2为cat([h,c])→Linear)
-2. Gate偏置初始化-1.0: sigmoid≈0.27, 初始偏向"特有"
-3. |cos|替代cos²正交正则: 正确处理负相关
-4. CrossAttentionFusion: s-c双向交叉注意力融合
-5. Broken Mixup: 对抗训练式特征级正则 (仅训练时, 不混标签)
+V3→V5关键改进 (方案B):
+B1. 标量Gate + 去LayerNorm: 3个可学习标量替代15K参数gate, s=h-gate·c无LayerNorm
+B2. 语言引导交互: l-self + v←l + a←l 替代全交叉注意力, 共享FFN
+B3. 门控融合: 4个标量门控替代4个MHA, 参数71K→31K
 
 数据流 (4层):
 L1  特征提取            BERT + Conv1d投影
-L2  跨模态交互          3模态全交叉注意力 (1层)
-L3  残差分解            SharedExtractor→c, s=h-gate⊙c (分离投影)
-L5  交叉注意力融合      s-c双向交叉注意力+MLP预测
+L2  语言引导交互         l-self + v←l + a←l + 共享FFN
+L3  残差分解            SharedExtractor→c, s=h-gate⊙c (标量gate, 无LayerNorm)
+L5  门控融合            标量门控s↔c双向信息交换+MLP预测
 """
 
 import torch
@@ -23,10 +21,10 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 from ...subNets import BertTextEncoder
 from .idr_modules import (
-    CrossModalInteraction,
+    LanguageGuidedInteraction,
     ResidualDecomposition,
     IterativeRefinement,
-    CrossAttentionFusion,
+    GatedFusion,
     orth_regularization,
 )
 
@@ -76,18 +74,18 @@ class DLF_IDR(nn.Module):
             kernel_size=args.conv1d_kernel_size_v, padding=0, bias=False
         )
 
-        # ========== L2: 跨模态交互层 ==========
+        # ========== L2: 语言引导跨模态交互 (V5 B2) ==========
         num_interaction_layers = getattr(args, 'idr_num_interaction_layers', 1)
-        self.cross_modal_interaction = CrossModalInteraction(
+        self.cross_modal_interaction = LanguageGuidedInteraction(
             embed_dim=self.d_l, num_heads=nheads,
             dropout=attn_dropout, num_layers=num_interaction_layers
         )
 
-        # ========== L3: 残差分解层 ==========
-        gate_bias = getattr(args, 'idr_gate_bias', -1.0)
+        # ========== L3: 残差分解层 (V5 B1: 标量gate) ==========
+        gate_init = getattr(args, 'idr_gate_bias', -1.0)
         self.residual_decomposition = ResidualDecomposition(
             embed_dim=self.d_l, num_heads=nheads,
-            dropout=attn_dropout, gate_bias=gate_bias
+            dropout=attn_dropout, gate_init=gate_init
         )
 
         # ========== L4: 迭代精炼层 (V3: 默认禁用) ==========
@@ -97,9 +95,9 @@ class DLF_IDR(nn.Module):
             dropout=attn_dropout, num_iters=num_refine_iters
         )
 
-        # ========== L5: 交叉注意力融合 ==========
+        # ========== L5: 门控融合 (V5 B3) ==========
         fusion_dropout = getattr(args, 'output_dropout', 0.5)
-        self.attention_fusion = CrossAttentionFusion(
+        self.attention_fusion = GatedFusion(
             embed_dim=self.d_l, output_dim=1, dropout=fusion_dropout
         )
 
@@ -138,7 +136,7 @@ class DLF_IDR(nn.Module):
 
     def forward(self, text, audio, video):
         """
-        IDR V3前向传播 (4层, L4默认跳过)
+        IDR V5前向传播 (4层, L4默认跳过)
         输入: text[B,50,768] audio[B,50,5] video[B,50,20]
         输出: 字典 (与训练循环兼容)
         """
@@ -158,14 +156,14 @@ class DLF_IDR(nn.Module):
         h_v = proj_x_v.permute(2, 0, 1)
         h_a = proj_x_a.permute(2, 0, 1)
 
-        # ========== L2: 跨模态交互 ==========
+        # ========== L2: 语言引导交互 (V5 B2) ==========
         h_l, h_v, h_a = self.cross_modal_interaction(h_l, h_v, h_a)
         
         # V3: Mixup正则 (在L2输出上, L3分解之前)
         h_l, h_v, h_a = self._feature_mixup(h_l, h_v, h_a)
 
-        # ========== L3: 残差分解 ==========
-        s_l, s_v, s_a, c, decompose_gate_info = self.residual_decomposition(h_l, h_v, h_a)
+        # ========== L3: 残差分解 (V5 B1: 标量gate, 无LayerNorm) ==========
+        s_l, s_v, s_a, c, decompose_gate_info, recon_loss = self.residual_decomposition(h_l, h_v, h_a)
 
         # ========== L4: 迭代精炼 (V3: 默认跳过) ==========
         if self.iterative_refinement.num_iters > 0:
@@ -173,7 +171,7 @@ class DLF_IDR(nn.Module):
         else:
             refine_gate_info = {}
 
-        # ========== L5: 交叉注意力融合 ==========
+        # ========== L5: 门控融合 (V5 B3) ==========
         output_logit, logits_c, logits_s = self.attention_fusion(s_l, s_v, s_a, c)
 
         # ========== 正交正则 (V3: |cos|替代cos²) ==========
@@ -189,6 +187,7 @@ class DLF_IDR(nn.Module):
             'logits_c': logits_c,
             'logits_s': logits_s,
             'orth_loss': orth_loss,
+            'recon_loss': recon_loss,
             's_l': s_l, 's_v': s_v, 's_a': s_a, 'c': c,
             'h_l': h_l, 'h_v': h_v, 'h_a': h_a,
             'origin_l': proj_x_l.permute(2, 0, 1),

@@ -1,20 +1,23 @@
 """
-IDR V3 Modules: Interact-Decompose-Fuse 架构核心模块
+IDR V5 Modules: Interact-Decompose-Fuse 架构核心模块
 ====================================================
-V2→V3关键改进:
-1. Gate分离投影: W_h·h + W_c·c + bias (V2为cat([h,c])→Linear)
-2. Gate偏置初始化-1.0: sigmoid≈0.27, 初始偏向"特有"
-3. |cos|替代cos²正交正则: 正确处理负相关
-4. CrossAttentionFusion: s-c双向交叉注意力融合
-5. 简化MLP: 4D→2D→1 (V2为4D→2D→2D→1)
-6. Mixup正则: 特征级broken Mixup (对抗训练式)
+V3→V5关键改进 (方案B):
+1. B1: 标量Gate (3个Parameter替代15K参数) + 去掉s的LayerNorm
+   - 保留恒等性 gate·c + s ≈ h, 消除recon_loss需求
+   - Gate梯度路径: task_loss → s → gate*c → gate_raw (直接, 无LayerNorm稀释)
+2. B2: 语言引导交互 (l-self + v←l + a←l) + 共享FFN
+   - 替代全交叉注意力, 提供"语言主导情感"的归纳偏置
+   - 3个独立FFN合并为1个共享FFN, 减少参数
+3. B3: 门控融合替代交叉注意力融合
+   - 4个MHA → 4个标量门控, 参数从71K降至~31K
 
 模块列表:
-1. CrossModalInteraction   - 跨模态全交互 (V3: 1层)
-2. ResidualDecomposition   - 残差分解 (V3: 分离投影gate+|cos|正交)
-3. IterativeRefinement     - 迭代精炼 (V3: 支持num_iters=0禁用)
-4. CrossAttentionFusion    - s-c交叉注意力融合预测 (V3: 新融合)
-5. orth_regularization     - 正交正则 (V3: |cos|替代cos²)
+1. LanguageGuidedInteraction  - 语言引导跨模态交互 (V5新增, B2)
+2. ResidualDecomposition       - 残差分解 (V5: 标量gate+无LayerNorm, B1)
+3. GatedCrossAttention         - 门控跨模态注意力 (保持不变)
+4. IterativeRefinement         - 迭代精炼 (保持不变)
+5. GatedFusion                 - 门控融合预测 (V5新增, B3)
+6. orth_regularization         - 正交正则 (保持不变)
 """
 
 import math
@@ -24,23 +27,29 @@ import torch.nn.functional as F
 
 
 # ============================================================
-# 1. Cross-Modal Interaction Layer
+# 1. Language-Guided Interaction Layer (V5: B2)
 # ============================================================
 
-class CrossModalInteraction(nn.Module):
+class LanguageGuidedInteraction(nn.Module):
     """
-    跨模态全交互: 3模态全交叉注意力
-    
-    V3: 默认1层交互, 减少参数防止过拟合
+    V5 B2: 语言引导跨模态交互
+
+    替代V3的全交叉注意力(cat→self-attention→split):
+    - l: self-attention 语言自精炼
+    - v←l: cross-attention 视觉从语言获取语义上下文
+    - a←l: cross-attention 音频从语言获取语义上下文
+    - 共享FFN: 3模态共用1个FFN, 减少参数+增强泛化
+
+    归纳偏置: 语言是情感分析的主导模态, 非语言模态需要语言引导
     """
     def __init__(self, embed_dim, num_heads=10, dropout=0.1, num_layers=1):
         super().__init__()
         self.num_layers = num_layers
         self.layers = nn.ModuleList([
-            CrossModalInteractionLayer(embed_dim, num_heads, dropout)
+            LanguageGuidedInteractionLayer(embed_dim, num_heads, dropout)
             for _ in range(num_layers)
         ])
-    
+
     def forward(self, h_l, h_v, h_a):
         """
         输入: h_l, h_v, h_a [S, B, D] (来自Conv1d投影)
@@ -51,32 +60,30 @@ class CrossModalInteraction(nn.Module):
         return h_l, h_v, h_a
 
 
-class CrossModalInteractionLayer(nn.Module):
-    """单层跨模态交互: 全交叉注意力 + FFN"""
+class LanguageGuidedInteractionLayer(nn.Module):
+    """单层语言引导交互"""
     def __init__(self, embed_dim, num_heads=10, dropout=0.1):
         super().__init__()
-        self.cross_attn = nn.MultiheadAttention(
+        # 语言自注意力
+        self.l_self_attn = nn.MultiheadAttention(
             embed_dim, num_heads, dropout=dropout, batch_first=False
         )
-        self.norm_l = nn.LayerNorm(embed_dim)
-        self.norm_v = nn.LayerNorm(embed_dim)
-        self.norm_a = nn.LayerNorm(embed_dim)
-        # 每个模态独立FFN
-        self.ffn_l = nn.Sequential(
-            nn.Linear(embed_dim, embed_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(embed_dim * 2, embed_dim),
-            nn.Dropout(dropout),
+        self.l_self_norm = nn.LayerNorm(embed_dim)
+
+        # 视觉 ← 语言 交叉注意力
+        self.v_cross_attn = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=dropout, batch_first=False
         )
-        self.ffn_v = nn.Sequential(
-            nn.Linear(embed_dim, embed_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(embed_dim * 2, embed_dim),
-            nn.Dropout(dropout),
+        self.v_cross_norm = nn.LayerNorm(embed_dim)
+
+        # 音频 ← 语言 交叉注意力
+        self.a_cross_attn = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=dropout, batch_first=False
         )
-        self.ffn_a = nn.Sequential(
+        self.a_cross_norm = nn.LayerNorm(embed_dim)
+
+        # 共享FFN (V5: 3模态共用, 减少~20K参数)
+        self.shared_ffn = nn.Sequential(
             nn.Linear(embed_dim, embed_dim * 2),
             nn.GELU(),
             nn.Dropout(dropout),
@@ -88,46 +95,53 @@ class CrossModalInteractionLayer(nn.Module):
         self.ffn_norm_a = nn.LayerNorm(embed_dim)
 
     def forward(self, h_l, h_v, h_a):
-        S = h_l.size(0)
-        # 拼接3个模态: [3S, B, D]
-        combined = torch.cat([h_l, h_v, h_a], dim=0)
-        # 全交互: 每个token可以attend到3个模态的所有token
-        attn_out, _ = self.cross_attn(combined, combined, combined)
-        # 残差连接 + LayerNorm (分离回3个模态)
-        h_l_out = self.norm_l(h_l + attn_out[:S])
-        h_v_out = self.norm_v(h_v + attn_out[S:2*S])
-        h_a_out = self.norm_a(h_a + attn_out[2*S:])
-        # FFN + 残差
-        h_l_out = self.ffn_norm_l(h_l_out + self.ffn_l(h_l_out))
-        h_v_out = self.ffn_norm_v(h_v_out + self.ffn_v(h_v_out))
-        h_a_out = self.ffn_norm_a(h_a_out + self.ffn_a(h_a_out))
-        return h_l_out, h_v_out, h_a_out
+        # 1. 语言自注意力: 语言精炼自身表示
+        l_attn, _ = self.l_self_attn(h_l, h_l, h_l)
+        h_l = self.l_self_norm(h_l + l_attn)
+
+        # 2. 视觉 ← 语言: 视觉从语言获取语义上下文
+        v_attn, _ = self.v_cross_attn(h_v, h_l, h_l)
+        h_v = self.v_cross_norm(h_v + v_attn)
+
+        # 3. 音频 ← 语言: 音频从语言获取语义上下文
+        a_attn, _ = self.a_cross_attn(h_a, h_l, h_l)
+        h_a = self.a_cross_norm(h_a + a_attn)
+
+        # 4. 共享FFN: 所有模态通过同一个FFN
+        h_l = self.ffn_norm_l(h_l + self.shared_ffn(h_l))
+        h_v = self.ffn_norm_v(h_v + self.shared_ffn(h_v))
+        h_a = self.ffn_norm_a(h_a + self.shared_ffn(h_a))
+
+        return h_l, h_v, h_a
 
 
 # ============================================================
-# 2. Residual Decomposition Layer
+# 2. Residual Decomposition Layer (V5: B1)
 # ============================================================
 
 class ResidualDecomposition(nn.Module):
     """
-    V3残差分解: 分离投影Gate + |cos|正交
-    
-    V2→V3关键修改:
-    1. Gate分离投影: W_h·h + W_c·c + bias (V2为cat([h,c])→Linear)
-       - h和c各自有独立投影, 梯度信号更强
-    2. Gate偏置初始化-1.0: sigmoid≈0.27, 初始偏向"特有", 保留更多独有信息
-    3. 移除温度退火: 减少超参数, 简化gate
+    V5 B1: 标量Gate + 无LayerNorm残差分解
+
+    V3→V5关键修改:
+    1. Gate: 逐元素Linear(D,D)×6 (15K参数) → 3个可学习标量 (3参数)
+       - gate_raw_m (初始=-1.0, sigmoid≈0.27) → 直接可微
+       - 梯度路径: task_loss → s → gate*c → sigmoid(gate_raw) 无中间层稀释
+    2. 去掉s的LayerNorm: 保留 gate·c + s = h 的恒等性
+       - V3问题: LayerNorm(h - gate*c)破坏了恒等式, 需要recon_loss补偿
+       - V5: s = h - gate*c 直接输出, 恒等式天然成立, recon_loss=0
+    3. gate每模态独立标量: 允许不同模态有不同的共享/特有平衡
     """
-    def __init__(self, embed_dim, num_heads=10, dropout=0.1, gate_bias=-1.0):
+    def __init__(self, embed_dim, num_heads=10, dropout=0.1, gate_init=-1.0):
         super().__init__()
         self.embed_dim = embed_dim
-        # 共享提取器: 跨模态注意力找共同模式
+
+        # 共享提取器 (保持不变)
         self.shared_query_proj = nn.Linear(embed_dim, embed_dim)
         self.shared_cross_attn = nn.MultiheadAttention(
             embed_dim, num_heads, dropout=dropout, batch_first=False
         )
         self.shared_norm = nn.LayerNorm(embed_dim)
-        # FFN for shared representation
         self.shared_ffn = nn.Sequential(
             nn.Linear(embed_dim, embed_dim * 2),
             nn.GELU(),
@@ -136,74 +150,59 @@ class ResidualDecomposition(nn.Module):
             nn.Dropout(dropout),
         )
         self.shared_ffn_norm = nn.LayerNorm(embed_dim)
-        
-        # V3: Gate分离投影 W_h·h + W_c·c + bias
-        self.gate_h_l = nn.Linear(embed_dim, embed_dim)
-        self.gate_h_v = nn.Linear(embed_dim, embed_dim)
-        self.gate_h_a = nn.Linear(embed_dim, embed_dim)
-        self.gate_c_l = nn.Linear(embed_dim, embed_dim)
-        self.gate_c_v = nn.Linear(embed_dim, embed_dim)
-        self.gate_c_a = nn.Linear(embed_dim, embed_dim)
-        
-        # V3: bias=-1.0, gate初始≈0.27 (偏向特有, 保留更多独有信息)
-        self.gate_bias_l = nn.Parameter(torch.tensor(gate_bias))
-        self.gate_bias_v = nn.Parameter(torch.tensor(gate_bias))
-        self.gate_bias_a = nn.Parameter(torch.tensor(gate_bias))
-        
-        self.norm_s_l = nn.LayerNorm(embed_dim)
-        self.norm_s_v = nn.LayerNorm(embed_dim)
-        self.norm_s_a = nn.LayerNorm(embed_dim)
-    
+
+        # V5 B1: 标量gate (3个参数替代15K)
+        # gate_init=-1.0 → sigmoid(-1.0)≈0.27, 初始偏向"特有"
+        self.gate_raw_l = nn.Parameter(torch.tensor(gate_init))
+        self.gate_raw_v = nn.Parameter(torch.tensor(gate_init))
+        self.gate_raw_a = nn.Parameter(torch.tensor(gate_init))
+
     def forward(self, h_l, h_v, h_a):
         """
         输入: h_l, h_v, h_a [S, B, D] (交互后的表示)
-        输出: s_l, s_v, s_a, c [S, B, D], gate_info dict
+        输出: s_l, s_v, s_a, c [S, B, D], gate_info dict, recon_loss (恒为0)
         """
-        # Step A: 提取共享表示
+        # Step A: 提取共享表示 (保持不变)
         shared_query = (h_l + h_v + h_a) / 3.0  # [S, B, D]
         shared_query = self.shared_query_proj(shared_query)
-        
+
         kv = torch.cat([h_l, h_v, h_a], dim=0)  # [3S, B, D]
-        
+
         c, _ = self.shared_cross_attn(shared_query, kv, kv)  # [S, B, D]
         c = self.shared_norm(shared_query + c)
         c = self.shared_ffn_norm(c + self.shared_ffn(c))
-        
-        # Step B: V3分离投影Gate
-        # gate_m = σ(W_h_m(h_m) + W_c_m(c) + bias_m)
-        gate_l_val = torch.sigmoid(
-            self.gate_h_l(h_l) + self.gate_c_l(c) + self.gate_bias_l
-        )
-        gate_v_val = torch.sigmoid(
-            self.gate_h_v(h_v) + self.gate_c_v(c) + self.gate_bias_v
-        )
-        gate_a_val = torch.sigmoid(
-            self.gate_h_a(h_a) + self.gate_c_a(c) + self.gate_bias_a
-        )
-        
-        # s = h - gate ⊙ c
-        s_l = self.norm_s_l(h_l - gate_l_val * c)
-        s_v = self.norm_s_v(h_v - gate_v_val * c)
-        s_a = self.norm_s_a(h_a - gate_a_val * c)
-        
+
+        # Step B: V5 标量gate分解
+        gate_l = torch.sigmoid(self.gate_raw_l)  # scalar
+        gate_v = torch.sigmoid(self.gate_raw_v)
+        gate_a = torch.sigmoid(self.gate_raw_a)
+
+        # s = h - gate·c  (无LayerNorm, 保留恒等性)
+        s_l = h_l - gate_l * c
+        s_v = h_v - gate_v * c
+        s_a = h_a - gate_a * c
+
+        # recon_loss恒为0 (恒等式天然成立, 无需约束)
+        recon_loss = torch.tensor(0.0, device=h_l.device)
+
         gate_info = {
-            'gate_l_mean': gate_l_val.mean().detach(),
-            'gate_v_mean': gate_v_val.mean().detach(),
-            'gate_a_mean': gate_a_val.mean().detach(),
+            'gate_l_mean': gate_l.detach(),
+            'gate_v_mean': gate_v.detach(),
+            'gate_a_mean': gate_a.detach(),
         }
-        
-        return s_l, s_v, s_a, c, gate_info
+
+        return s_l, s_v, s_a, c, gate_info, recon_loss
 
 
 # ============================================================
-# 3. Gated Cross Attention (for IterativeRefinement)
+# 3. Gated Cross Attention (for IterativeRefinement, 保持不变)
 # ============================================================
 
 class GatedCrossAttention(nn.Module):
     """
     门控跨模态注意力: 语言引导的跨模态信息聚合
     用于迭代精炼中s特征的语言引导增强
-    
+
     优化点:
     - gate偏置初始化为0, 让增强从零开始渐进(不破坏s特征)
     - 残差连接保证信息不丢失
@@ -214,7 +213,6 @@ class GatedCrossAttention(nn.Module):
             embed_dim, num_heads, dropout=dropout, batch_first=False
         )
         self.gate = nn.Linear(embed_dim * 2, embed_dim)
-        # 偏置初始化为0: gate初始≈0.5, 增强从温和开始
         nn.init.zeros_(self.gate.bias)
         self.gate_act = nn.Sigmoid()
         self.norm = nn.LayerNorm(embed_dim)
@@ -233,24 +231,20 @@ class GatedCrossAttention(nn.Module):
 
 
 # ============================================================
-# 4. Iterative Refinement Layer
+# 4. Iterative Refinement Layer (保持不变)
 # ============================================================
 
 class IterativeRefinement(nn.Module):
     """
-    迭代精炼: 支持 num_iters=0 禁用 (V3: 默认禁用以减少过拟合)
-    
-    V3变更: 默认num_iters=0, 在模型forward中跳过此层
+    迭代精炼: 支持 num_iters=0 禁用 (V3/V5: 默认禁用以减少过拟合)
     """
     def __init__(self, embed_dim, num_heads=10, dropout=0.1, num_iters=0):
         super().__init__()
         self.num_iters = num_iters
-        
+
         for i in range(num_iters):
-            # s特征语言引导: v←l, a←l
             setattr(self, f's2v_{i}', GatedCrossAttention(embed_dim, num_heads, dropout))
             setattr(self, f's2a_{i}', GatedCrossAttention(embed_dim, num_heads, dropout))
-            # s_l self-attention增强 (语言特有信息也需要精炼)
             setattr(self, f's_l_self_{i}', nn.MultiheadAttention(
                 embed_dim, num_heads, dropout=dropout, batch_first=False
             ))
@@ -263,8 +257,7 @@ class IterativeRefinement(nn.Module):
                 nn.Dropout(dropout),
             ))
             setattr(self, f's_l_ffn_norm_{i}', nn.LayerNorm(embed_dim))
-            
-            # c特征self-attention + FFN增强
+
             setattr(self, f'c_self_{i}', nn.MultiheadAttention(
                 embed_dim, num_heads, dropout=dropout, batch_first=False
             ))
@@ -277,207 +270,163 @@ class IterativeRefinement(nn.Module):
                 nn.Dropout(dropout),
             ))
             setattr(self, f'c_ffn_norm_{i}', nn.LayerNorm(embed_dim))
-            
-            # 重新分解的gate (每轮独立的gate, 偏置0.5)
+
             for m_name in ['l', 'v', 'a']:
                 gate = nn.Sequential(nn.Linear(embed_dim * 2, embed_dim), nn.Sigmoid())
                 nn.init.constant_(gate[0].bias, 0.5)
                 setattr(self, f'rgate_{m_name}_{i}', gate)
                 setattr(self, f'rnorm_s_{m_name}_{i}', nn.LayerNorm(embed_dim))
             setattr(self, f'rnorm_c_{i}', nn.LayerNorm(embed_dim))
-            
-            # 残差跳跃连接缩放因子
+
             setattr(self, f'residual_alpha_{i}', nn.Parameter(torch.tensor(0.1)))
-    
+
     def forward(self, s_l, s_v, s_a, c):
-        """
-        输入: s_l, s_v, s_a, c [S, B, D]
-        输出: s_l*, s_v*, s_a*, c* [S, B, D], gate_info dict
-        """
         gate_info = {}
-        # 保存原始输入用于残差跳跃
         s_l_orig, s_v_orig, s_a_orig, c_orig = s_l, s_v, s_a, c
-        
+
         for i in range(self.num_iters):
-            # ① s特征增强
-            # s_v, s_a: 语言引导增强
             s_v = getattr(self, f's2v_{i}')(s_v, s_l)
             s_a = getattr(self, f's2a_{i}')(s_a, s_l)
-            # s_l: self-attention增强
             s_l_attn, _ = getattr(self, f's_l_self_{i}')(s_l, s_l, s_l)
             s_l = getattr(self, f's_l_norm_{i}')(s_l + s_l_attn)
             s_l = getattr(self, f's_l_ffn_norm_{i}')(s_l + getattr(self, f's_l_ffn_{i}')(s_l))
-            
-            # ② c特征self-attention + FFN增强
+
             c_attn, _ = getattr(self, f'c_self_{i}')(c, c, c)
             c = getattr(self, f'c_norm_{i}')(c + c_attn)
             c = getattr(self, f'c_ffn_norm_{i}')(c + getattr(self, f'c_ffn_{i}')(c))
-            
-            # ③ 重新分解: 从增强后的(s+c)中重新提取s和c
-            # h_m_recon = s_m + c (增强后的完整表示)
-            # s_m_new = h_m_recon - gate_m(h_m_recon, c) ⊙ c
+
             for m_name, s_m in [('l', s_l), ('v', s_v), ('a', s_a)]:
-                h_m = s_m + c  # 增强后的完整表示
+                h_m = s_m + c
                 gate = getattr(self, f'rgate_{m_name}_{i}')(torch.cat([h_m, c], dim=-1))
                 s_new = getattr(self, f'rnorm_s_{m_name}_{i}')(h_m - gate * c)
                 gate_info[f'refine_gate_{m_name}_{i}'] = gate.mean().detach()
                 if m_name == 'l': s_l = s_new
                 elif m_name == 'v': s_v = s_new
                 else: s_a = s_new
-            
+
             c = getattr(self, f'rnorm_c_{i}')(c)
-            
-            # ④ 残差跳跃连接: 添加原始s/c的缩放残差
-            # 防止多层迭代后s/c偏离原始表示太远
+
             alpha = torch.sigmoid(getattr(self, f'residual_alpha_{i}'))
             s_l = s_l + alpha * s_l_orig
             s_v = s_v + alpha * s_v_orig
             s_a = s_a + alpha * s_a_orig
             c = c + alpha * c_orig
-            
+
             gate_info[f'refine_residual_alpha_{i}'] = alpha.detach()
-        
+
         return s_l, s_v, s_a, c, gate_info
 
 
 # ============================================================
-# 5. Cross-Attention Fusion + Prediction
+# 5. Gated Fusion + Prediction (V5: B3)
 # ============================================================
 
-class CrossAttentionFusion(nn.Module):
+class GatedFusion(nn.Module):
     """
-    V3: s-c双向交叉注意力融合
-    
-    核心思想: s(特有)和c(共享)通过交叉注意力互相增强
-    - s→c: s特征作为Query, c作为Key/Value → s获得共享上下文
-    - c→s: c特征作为Query, s作为Key/Value → c获得特有细节
-    
-    数据流:
-    1. 序列注意力池化: [S,B,D] → [B,D] (4路各自池化)
-    2. s→c交叉注意力: 每个s_m从c中获取共享上下文, 残差连接
-    3. c→s交叉注意力: c从s中获取特有细节, 残差连接
-    4. 融合: cat(s_enhanced_l, s_enhanced_v, s_enhanced_a, c_enhanced) → MLP → output
-    5. 辅助预测: c→logits_c, s→logits_s
+    V5 B3: 门控融合替代交叉注意力融合
+
+    替代V3的CrossAttentionFusion (4个MHA, 71K参数):
+    - 注意力池化 (保留): [S,B,D] → [B,D]×4
+    - s↔c 门控信息交换: 标量门控替代MHA交叉注意力
+      · s_m_enriched = s_m + σ(Linear(cat(s_m, c))) ⊙ c
+      · c_enriched = c + σ(Linear(cat(c, s_pooled))) ⊙ s_pooled
+    - concat + MLP → output
+
+    参数: ~31K (vs V3的71K, 减少56%)
     """
     def __init__(self, embed_dim, output_dim=1, dropout=0.5):
         super().__init__()
         self.embed_dim = embed_dim
-        
+
         # 序列注意力池化: 学习每个时间步的重要性
         self.attn_pool_l = nn.Linear(embed_dim, 1)
         self.attn_pool_v = nn.Linear(embed_dim, 1)
         self.attn_pool_a = nn.Linear(embed_dim, 1)
         self.attn_pool_c = nn.Linear(embed_dim, 1)
-        
-        # ===== s→c交叉注意力: s从c获取共享上下文 =====
-        self.s_l_cross = nn.MultiheadAttention(
-            embed_dim, num_heads=5, dropout=dropout, batch_first=False
-        )
-        self.s_l_cross_norm = nn.LayerNorm(embed_dim)
-        
-        self.s_v_cross = nn.MultiheadAttention(
-            embed_dim, num_heads=5, dropout=dropout, batch_first=False
-        )
-        self.s_v_cross_norm = nn.LayerNorm(embed_dim)
-        
-        self.s_a_cross = nn.MultiheadAttention(
-            embed_dim, num_heads=5, dropout=dropout, batch_first=False
-        )
-        self.s_a_cross_norm = nn.LayerNorm(embed_dim)
-        
-        # ===== c→s交叉注意力: c从s获取特有细节 =====
-        self.c_cross = nn.MultiheadAttention(
-            embed_dim, num_heads=5, dropout=dropout, batch_first=False
-        )
-        self.c_cross_norm = nn.LayerNorm(embed_dim)
-        
-        # ===== 最终预测 =====
-        # 拼接 [s_enh_l, s_enh_v, s_enh_a, c_enh] → [B, 4D]
+
+        # V5 B3: 标量门控 (替代4个MHA)
+        # s_m从c获取共享上下文: s_m += σ(Linear(cat(s_m, c))) * c
+        self.gate_s_l = nn.Linear(embed_dim * 2, 1)
+        self.gate_s_v = nn.Linear(embed_dim * 2, 1)
+        self.gate_s_a = nn.Linear(embed_dim * 2, 1)
+        # c从s获取特有细节: c += σ(Linear(cat(c, mean(s)))) * mean(s)
+        self.gate_c = nn.Linear(embed_dim * 2, 1)
+
+        # 最终预测 MLP
         self.proj = nn.Linear(embed_dim * 4, embed_dim * 2)
         self.out = nn.Linear(embed_dim * 2, output_dim)
         self.norm = nn.LayerNorm(embed_dim * 2)
         self.dropout = dropout
-        
+
         # c辅助预测
         self.c_proj = nn.Linear(embed_dim, embed_dim)
         self.c_out = nn.Linear(embed_dim, output_dim)
-        
+
         # s辅助预测
         self.s_proj = nn.Linear(embed_dim * 3, embed_dim)
         self.s_out = nn.Linear(embed_dim, output_dim)
-    
+
     def _attention_pool(self, x, attn_weight):
         """注意力池化: x [S, B, D] → pooled [B, D]"""
         scores = attn_weight(x).squeeze(-1)  # [S, B]
         weights = F.softmax(scores, dim=0)    # [S, B]
         pooled = (x * weights.unsqueeze(-1)).sum(dim=0)  # [B, D]
         return pooled
-    
+
     def forward(self, s_l, s_v, s_a, c):
         """
         输入: s_l, s_v, s_a, c [S, B, D]
         输出: output_logit, logits_c, logits_s (all [B, 1])
         """
-        # 1. 注意力池化
-        s_l_p = self._attention_pool(s_l, self.attn_pool_l)  # [B, D]
+        # 1. 注意力池化: [S,B,D] → [B,D]
+        s_l_p = self._attention_pool(s_l, self.attn_pool_l)
         s_v_p = self._attention_pool(s_v, self.attn_pool_v)
         s_a_p = self._attention_pool(s_a, self.attn_pool_a)
         c_p = self._attention_pool(c, self.attn_pool_c)
-        
-        # 2. s→c交叉注意力: 每个s_m从c中获取共享上下文
-        # Q=s_m, K=V=c, 残差连接
-        c_kv = c_p.unsqueeze(0)  # [1, B, D]
-        
-        s_l_q = s_l_p.unsqueeze(0)  # [1, B, D]
-        s_l_attn, _ = self.s_l_cross(s_l_q, c_kv, c_kv)
-        s_l_enhanced = self.s_l_cross_norm(s_l_p + s_l_attn.squeeze(0))  # [B, D]
-        
-        s_v_q = s_v_p.unsqueeze(0)
-        s_v_attn, _ = self.s_v_cross(s_v_q, c_kv, c_kv)
-        s_v_enhanced = self.s_v_cross_norm(s_v_p + s_v_attn.squeeze(0))
-        
-        s_a_q = s_a_p.unsqueeze(0)
-        s_a_attn, _ = self.s_a_cross(s_a_q, c_kv, c_kv)
-        s_a_enhanced = self.s_a_cross_norm(s_a_p + s_a_attn.squeeze(0))
-        
-        # 3. c→s交叉注意力: c从s中获取特有细节
-        # Q=c, K=V=cat(s_l, s_v, s_a) 沿序列维度
-        s_kv = torch.cat([s_l_p, s_v_p, s_a_p], dim=0).view(3, -1, self.embed_dim)  # [3, B, D]
-        c_q = c_p.unsqueeze(0)  # [1, B, D]
-        c_attn, _ = self.c_cross(c_q, s_kv, s_kv)
-        c_enhanced = self.c_cross_norm(c_p + c_attn.squeeze(0))  # [B, D]
-        
-        # 4. 融合: 拼接 + MLP
-        fused = torch.cat([s_l_enhanced, s_v_enhanced, s_a_enhanced, c_enhanced], dim=-1)  # [B, 4D]
+
+        # 2. s↔c 门控信息交换
+        # s_m从c获取共享上下文
+        gate_l_val = torch.sigmoid(self.gate_s_l(torch.cat([s_l_p, c_p], dim=-1)))  # [B, 1]
+        s_l_enriched = s_l_p + gate_l_val * c_p
+
+        gate_v_val = torch.sigmoid(self.gate_s_v(torch.cat([s_v_p, c_p], dim=-1)))
+        s_v_enriched = s_v_p + gate_v_val * c_p
+
+        gate_a_val = torch.sigmoid(self.gate_s_a(torch.cat([s_a_p, c_p], dim=-1)))
+        s_a_enriched = s_a_p + gate_a_val * c_p
+
+        # c从s均值获取特有细节
+        s_pooled = (s_l_enriched + s_v_enriched + s_a_enriched) / 3.0
+        gate_c_val = torch.sigmoid(self.gate_c(torch.cat([c_p, s_pooled], dim=-1)))
+        c_enriched = c_p + gate_c_val * s_pooled
+
+        # 3. 融合: 拼接 + MLP
+        fused = torch.cat([s_l_enriched, s_v_enriched, s_a_enriched, c_enriched], dim=-1)  # [B, 4D]
         fused = F.gelu(self.proj(fused))
         fused = F.dropout(fused, p=self.dropout, training=self.training)
         fused = self.norm(fused)
         output = self.out(fused)
-        
-        # 5. c辅助预测
-        logits_c = self.c_out(F.gelu(self.c_proj(c_enhanced)))
-        
-        # 6. s辅助预测
-        s_cat = torch.cat([s_l_enhanced, s_v_enhanced, s_a_enhanced], dim=-1)
+
+        # 4. c辅助预测
+        logits_c = self.c_out(F.gelu(self.c_proj(c_enriched)))
+
+        # 5. s辅助预测
+        s_cat = torch.cat([s_l_enriched, s_v_enriched, s_a_enriched], dim=-1)
         logits_s = self.s_out(F.gelu(self.s_proj(s_cat)))
-        
+
         return output, logits_c, logits_s
 
 
 # ============================================================
-# 6. Orthogonal Regularization (轻量正交正则)
+# 6. Orthogonal Regularization (保持不变)
 # ============================================================
 
 def orth_regularization(s_l, s_v, s_a, c):
     """
-    V3正交正则: 使用|cos|替代cos², 正确处理负相关
-    
+    V3/V5正交正则: 使用|cos|替代cos², 正确处理负相关
+
     V2问题: cos²无法区分正相关和负相关
-      - V2训练中s-c_cos≈-0.25, 但cos²=0.0625很小
-      - 正则认为"已正交"但实际是反向相关!
-    
     V3修复: 使用|cos|, 无论正负都惩罚
-      - |cos|=0.25意味着25%的信息重叠, 需要继续分解
     """
     c_norm = F.normalize(c[-1], dim=-1)  # [B, D]
     cos_l = F.cosine_similarity(s_l[-1], c_norm, dim=-1).abs().mean()

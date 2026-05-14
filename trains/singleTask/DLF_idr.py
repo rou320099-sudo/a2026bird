@@ -1,16 +1,15 @@
 """
-IDR V3 训练循环: Interact-Decompose-Fuse 的训练逻辑
+IDR V5 训练循环: Interact-Decompose-Fuse 的训练逻辑
 =====================================================
-V2→V3关键改进:
-1. Broken Mixup (仅特征混合, 不混标签, 对抗训练式正则)
-2. Gate分离投影 + 差分学习率 (gate用更小lr)
-3. |cos|正交正则 (渐进式)
-4. SWA权重平均 (从E10开始)
-5. Label smoothing = 0.1
+V3→V5关键改进 (方案B):
+B1. 标量Gate (3个Parameter) + 去LayerNorm → gate梯度信号更强
+B2. 语言引导交互 (l-self + v←l + a←l + 共享FFN)
+B3. 门控融合 (标量门控替代MHA, 71K→31K)
 
 损失函数:
-L = 2.0 × L_task(output) + 0.5 × L_task(logits_c) + 0.3 × L_task(logits_s)
+L = 2.0 × L_task(output) + 0.3 × L_task(logits_c) + 0.2 × L_task(logits_s)
     + orth_weight × L_orth (渐进式, |cos|版)
+    + recon_weight × L_recon (恒为0, V5无需重建约束)
 """
 
 import logging
@@ -60,7 +59,7 @@ class DLF_IDR():
         self.MSE = MSE()
 
     def _build_optimizer(self, model):
-        """V3: 差分学习率 — 分解层gate用更小lr, 其余正常"""
+        """V5: 差分学习率 — 标量gate(gate_raw_)用更小lr, 其余正常"""
         bert_lr = getattr(self.args, 'bert_learning_rate', 2e-5)
         base_lr = self.args.learning_rate
         gate_lr = base_lr * 0.3  # gate需要更小lr做精细调整
@@ -89,7 +88,7 @@ class DLF_IDR():
                     continue
                 if 'text_model' in name:
                     bert_params.append(param)
-                elif 'gate_bias' in name or 'gate_h_' in name or 'gate_c_' in name:
+                elif 'gate_raw_' in name:
                     gate_params.append(param)
                 else:
                     other_params.append(param)
@@ -104,7 +103,7 @@ class DLF_IDR():
             param_groups.append({'params': bert_params, 'lr': bert_lr, 'weight_decay': 0.01})
 
         optimizer = optim.Adam(param_groups)
-        logger.info(f"V3优化器: other_lr={base_lr}, gate_lr={gate_lr}, bert_lr={bert_lr}, "
+        logger.info(f"V5优化器: other_lr={base_lr}, gate_lr={gate_lr}, bert_lr={bert_lr}, "
                     f"冻结BERT层={bert_frozen_count}, other参数={len(other_params)}, "
                     f"gate参数={len(gate_params)}, BERT参数={len(bert_params)}")
         return optimizer
@@ -121,11 +120,11 @@ class DLF_IDR():
                 return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
 
         scheduler = LambdaLR(optimizer, lr_lambda=warmup_cosine_decay)
-        logger.info(f"V3调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
+        logger.info(f"V5调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
         return scheduler
 
     def _get_orth_weight(self, epoch):
-        """V3: 渐进式正交 — Stage1(E1-2)不使用, Stage2逐步引入"""
+        """V5: 渐进式正交 — Stage1不使用, Stage2逐步引入"""
         orth_base = getattr(self.args, 'idr_orth_weight', 0.1)
         warmup_epochs = getattr(self.args, 'idr_orth_warmup', 3)
         if epoch <= warmup_epochs:
@@ -169,9 +168,10 @@ class DLF_IDR():
         max_epochs = self.args.early_stop * 6
         scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
 
-        # V3: SWA设置
+        # V5: SWA EMA设置
         use_swa = getattr(self.args, 'idr_use_swa', True)
-        swa_start = getattr(self.args, 'idr_swa_start', 10)
+        swa_start = getattr(self.args, 'idr_swa_start', 5)
+        swa_decay = getattr(self.args, 'idr_swa_decay', 0.99)
         swa_model = None
         swa_n = 0
         if use_swa:
@@ -179,7 +179,7 @@ class DLF_IDR():
             swa_model.eval()
             for p in swa_model.parameters():
                 p.requires_grad = False
-            logger.info(f"V3 SWA: 启用, 从Epoch {swa_start}开始平均")
+            logger.info(f"V5 SWA-EMA: 启用, 从Epoch {swa_start}开始, decay={swa_decay}")
 
         epochs, best_epoch = 0, 0
         if return_epoch_results:
@@ -188,6 +188,11 @@ class DLF_IDR():
                 'valid': [],
                 'test': []
             }
+        # 双tracking: 同时追踪best-Corr和best-Loss
+        best_val_corr = -1.0
+        best_val_loss = 1e8
+        best_epoch_corr = 0
+        best_epoch_loss = 0
         min_or_max = 'min' if self.args.KeyEval in ['Loss'] else 'max'
         best_valid = 1e8 if min_or_max == 'min' else 0
         min_delta = getattr(self.args, 'early_stop_min_delta', 1e-4)
@@ -204,6 +209,7 @@ class DLF_IDR():
             loss_c_aux_sum = 0.0
             loss_s_aux_sum = 0.0
             loss_main_sum = 0.0
+            loss_recon_sum = 0.0
 
             # gate监控
             gate_l_sum = 0.0
@@ -230,20 +236,25 @@ class DLF_IDR():
                     output = model[0](text, audio, vision)
 
                     # ========== 任务损失 ==========
-                    # V3: broken Mixup只混合特征不混合标签, 无需特殊处理
+                    # V5: broken Mixup只混合特征不混合标签, 无需特殊处理
                     loss_main = self.criterion(output['output_logit'], labels)
                     loss_c_aux = self.criterion(output['logits_c'], labels)
                     loss_s_aux = self.criterion(output['logits_s'], labels)
 
-                    loss_task = 2.0 * loss_main + 0.5 * loss_c_aux + 0.3 * loss_s_aux
+                    loss_task = 2.0 * loss_main + 0.3 * loss_c_aux + 0.2 * loss_s_aux
 
-                    # ========== 正交正则 (V3: |cos|版, 渐进式) ==========
+                    # ========== 正交正则 (|cos|版, 渐进式) ==========
                     orth_loss = output.get('orth_loss', 0)
                     orth_weight = self._get_orth_weight(epochs)
                     orth_val = orth_weight * orth_loss if isinstance(orth_loss, torch.Tensor) else 0
 
+                    # ========== 重建约束 (V3.1: gate·c + s ≈ h) ==========
+                    recon_loss = output.get('recon_loss', 0)
+                    recon_weight = getattr(self.args, 'idr_recon_weight', 0.3)
+                    recon_val = recon_weight * recon_loss if isinstance(recon_loss, torch.Tensor) else 0
+
                     # ========== 总损失 ==========
-                    combined_loss = loss_task + orth_val
+                    combined_loss = loss_task + orth_val + recon_val
 
                     # 监控
                     loss_task_sum += loss_task.item()
@@ -251,6 +262,7 @@ class DLF_IDR():
                     loss_orth_sum += orth_loss.item() if isinstance(orth_loss, torch.Tensor) else 0
                     loss_c_aux_sum += loss_c_aux.item()
                     loss_s_aux_sum += loss_s_aux.item()
+                    loss_recon_sum += recon_loss.item() if isinstance(recon_loss, torch.Tensor) else 0
 
                     # gate监控
                     gate_info = output.get('gate_info', {})
@@ -283,13 +295,12 @@ class DLF_IDR():
                 if not left_epochs:
                     optimizer.step()
 
-            # V3: SWA更新 (在指定epoch后开始平均权重)
+            # V5: SWA-EMA更新 (指数移动平均, 近期epoch权重更大)
             if use_swa and epochs >= swa_start:
                 with torch.no_grad():
                     swa_n += 1
-                    alpha = 1.0 / swa_n
                     for swa_p, model_p in zip(swa_model.parameters(), model[0].parameters()):
-                        swa_p.data.mul_(1.0 - alpha).add_(model_p.data, alpha=alpha)
+                        swa_p.data.mul_(swa_decay).add_(model_p.data, alpha=1.0 - swa_decay)
 
             train_loss = train_loss / len(dataloader['train'])
             pred, true = torch.cat(y_pred), torch.cat(y_true)
@@ -298,13 +309,14 @@ class DLF_IDR():
             n_batches = len(dataloader['train'])
             logger.info(
                 f">> Epoch: {epochs} "
-                f"TRAIN-(IDR-V3) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
+                f"TRAIN-(IDR-V5) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
                 f">> total_loss: {round(train_loss, 4)} "
                 f"task: {round(loss_task_sum / n_batches, 4)} "
                 f"main: {round(loss_main_sum / n_batches, 4)} "
                 f"c_aux: {round(loss_c_aux_sum / n_batches, 4)} "
                 f"s_aux: {round(loss_s_aux_sum / n_batches, 4)} "
                 f"orth(w={round(orth_weight, 4)}): {round(loss_orth_sum / n_batches, 4)} "
+                f"recon(w={round(recon_weight, 4)}): {round(loss_recon_sum / n_batches, 4)} "
                 f"{dict_to_str(train_results)}"
             )
 
@@ -338,13 +350,26 @@ class DLF_IDR():
 
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
-            # save best model
+
+            # 双tracking: 分别追踪best-Corr和best-Loss
+            val_corr = val_results.get('Corr', -1.0)
+            val_loss = val_results.get('Loss', 1e8)
+            if val_corr > best_val_corr:
+                best_val_corr = val_corr
+                best_epoch_corr = epochs
+                torch.save(model[0].state_dict(), f'./pt/DLF_IDR_{self.args.dataset_name}_best_corr.pth')
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_epoch_loss = epochs
+                torch.save(model[0].state_dict(), f'./pt/DLF_IDR_{self.args.dataset_name}_best_loss.pth')
+
+            # save best model (KeyEval指标, 用于early stop)
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
                 model_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '.pth'
                 torch.save(model[0].state_dict(), model_save_path)
-                # V3: 也保存SWA模型
+                # 同步保存SWA模型
                 if use_swa and swa_n > 0:
                     swa_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '_swa.pth'
                     torch.save(swa_model.state_dict(), swa_save_path)
@@ -357,21 +382,36 @@ class DLF_IDR():
                 epoch_results['test'].append(test_results)
             # early stop
             if epochs - best_epoch >= self.args.early_stop:
-                # 1) 当前模型测试(已过拟合,仅参考)
+                logger.info(f"V5 Early Stop: KeyEval={self.args.KeyEval}, "
+                           f"best_epoch={best_epoch}, best_val={best_valid:.4f}, "
+                           f"best_corr_epoch={best_epoch_corr}, best_loss_epoch={best_epoch_loss}")
+
+                # 1) CUR-TEST: 当前模型(参考, 可能已过拟合)
                 cur_test_results = self.do_test(model[0], dataloader['test'], mode="CUR-TEST")
 
-                # 2) 加载best保存模型重新测试
-                model_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '.pth'
-                logger.info(f"V3 Early Stop: 加载best保存模型(epoch={best_epoch})重新测试")
-                model[0].load_state_dict(torch.load(model_save_path, map_location=self.args.device, weights_only=True))
-                best_test_results = self.do_test(model[0], dataloader['test'], mode="BEST-TEST")
+                # 2) BEST-Corr-TEST: 加载VAL-Corr最优checkpoint
+                best_corr_path = f'./pt/DLF_IDR_{self.args.dataset_name}_best_corr.pth'
+                logger.info(f"V5: 加载best-Corr模型(epoch={best_epoch_corr}, val_corr={best_val_corr:.4f})")
+                model[0].load_state_dict(torch.load(best_corr_path, map_location=self.args.device, weights_only=True))
+                best_corr_test = self.do_test(model[0], dataloader['test'], mode="BEST-Corr-TEST")
 
-                # 3) SWA模型测试
+                # 3) BEST-Loss-TEST: 加载VAL-Loss最优checkpoint
+                best_loss_path = f'./pt/DLF_IDR_{self.args.dataset_name}_best_loss.pth'
+                logger.info(f"V5: 加载best-Loss模型(epoch={best_epoch_loss}, val_loss={best_val_loss:.4f})")
+                model[0].load_state_dict(torch.load(best_loss_path, map_location=self.args.device, weights_only=True))
+                best_loss_test = self.do_test(model[0], dataloader['test'], mode="BEST-Loss-TEST")
+
+                # 4) SWA-TEST: EMA权重平均模型 (主要结果)
                 if use_swa and swa_n > 0:
-                    logger.info(f"V3 SWA: 使用SWA模型(swa_n={swa_n})做最终测试")
+                    logger.info(f"V5 SWA-EMA: swa_n={swa_n}, decay={swa_decay}")
                     swa_test_results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
+                else:
+                    swa_test_results = cur_test_results
 
-                return epoch_results if return_epoch_results else None
+                # 返回SWA结果(主要)用于run.py保存CSV
+                if return_epoch_results:
+                    return epoch_results
+                return swa_test_results
 
     def do_test(self, model, dataloader, mode="VAL", return_sample_results=False):
 
@@ -408,7 +448,7 @@ class DLF_IDR():
 
         eval_results = self.metrics(pred, true)
         eval_results["Loss"] = round(eval_loss, 4)
-        logger.info(f"{mode}-(IDR-V3) >> {dict_to_str(eval_results)}")
+        logger.info(f"{mode}-(IDR-V5) >> {dict_to_str(eval_results)}")
 
         if return_sample_results:
             eval_results["Ids"] = ids

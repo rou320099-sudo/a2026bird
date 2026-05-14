@@ -1,8 +1,8 @@
 from .DLF_idr import DLF_IDR
 from .idr_modules import (
-    CrossModalInteraction,
+    LanguageGuidedInteraction,
     ResidualDecomposition,
     IterativeRefinement,
-    CrossAttentionFusion,
+    GatedFusion,
     orth_regularization,
 )
