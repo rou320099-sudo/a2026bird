@@ -153,8 +153,9 @@
       "idr_mixup_alpha": 0.2,
       "idr_label_smoothing": 0.1,
       "idr_use_swa": true,
-      "idr_swa_start": 5,
-      "idr_recon_weight": 0.3
+      "idr_swa_start": 10,
+      "idr_recon_weight": 0.3,
+      "idr_modality_dropout": 0.1
     },
     "datasetParams": {
       "mosi": {

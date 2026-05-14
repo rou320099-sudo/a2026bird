@@ -1,12 +1,13 @@
-# DLF → CMDA-Net: 多模态情感分析项目
+# DLF → IDR: 多模态情感分析项目
 
-基于AAAI 2025 DLF框架，重构为CMDA-Net（Cross-Modal Disentangled Alignment Network）架构。
+基于AAAI 2025 DLF框架，重构为IDR（Interact-Decompose-Fuse）架构。当前版本: IDR V6。
 
 ## 项目概述
 
-CMDA-Net 通过10层数据流水线处理文本/音频/视频三种模态，核心创新在于VICReg解耦约束、交错精炼、OT分布对齐和质量门控融合。
+IDR通过5层数据流水线处理文本/音频/视频三种模态，核心创新在于标量门控残差分解、语言引导交互、门控融合和逐模态特有预测。
 
-**数据流框架文档**: `docs/CMDA-Net-DataFlow.md`
+**技术文档**: `project_IDR_V6.md`
+**实验记录**: `progress_new_IDR_V6.md`
 
 ## 环境要求
 
@@ -17,8 +18,9 @@ CMDA-Net 通过10层数据流水线处理文本/音频/视频三种模态，核�
 ## 运行
 
 ```bash
-conda run -n DLF python train.py    # 训练
-conda run -n DLF python test.py     # 测试
+conda activate DLF
+python run.py --model DLF_IDR --dataset mosi --mode train    # 训练
+python run.py --model DLF_IDR --dataset mosi --mode test     # 测试
 ```
 
 **BERT离线**: 代码已设置 `TRANSFORMERS_OFFLINE=1`，确保本地有缓存。
@@ -27,46 +29,42 @@ conda run -n DLF python test.py     # 测试
 
 ```
 DLF/
-├── train.py / test.py           # 入口
-├── run.py                       # 主逻辑
-├── config/config.json           # 配置
+├── train.py / test.py              # 入口
+├── run.py                          # 主逻辑
+├── config/config.json              # 配置
 ├── trains/
 │   ├── singleTask/
-│   │   ├── DLF.py               # 训练/测试流程
+│   │   ├── DLF_idr.py              # IDR训练/测试流程
 │   │   ├── model/
-│   │   │   ├── DLF.py           # CMDA-Net核心模型(10层流水线)
-│   │   │   └── cmda_modules.py  # VICReg/Refinement/OT/QualityGate模块
-│   │   └── distillnets/
-│   ├── subNets/                 # BERT/Transformer等子网络
+│   │   │   ├── DLF_idr.py          # IDR核心模型(5层流水线)
+│   │   │   └── idr_modules.py      # 交互/分解/融合模块
+│   ├── subNets/                    # BERT/Transformer等子网络
 │   └── utils/
-├── docs/
-│   └── CMDA-Net-DataFlow.md     # 数据流框架说明
 ├── dataset/ pt/ result/ log/
-├── progress.md / task_plan.md / findings.md  # 进程文档
+├── progress_new_IDR_V6.md          # 实验记录
+├── project_IDR_V6.md               # 技术文档
 └── CLAUDE.md
 ```
 
-## CMDA-Net 10层流水线
+## IDR V6 5层流水线
 
 | 层 | 名称 | 关键操作 |
 |---|---|---|
 | L1 | 特征提取 | BERT + Conv1d |
-| L2 | 粗粒度解耦 | 独立s/c编码器(c=2层) |
-| L3 | VICReg约束 | 方差+协方差+不变性 |
-| L4 | 重构验证 | s+c→decoder→再编码 |
-| L5 | 交错精炼 | GatedCrossAttn+门控(2层) |
-| L6 | OT分布对齐 | Sinkhorn最优传输 |
-| L7 | c特征增强 | align+self_att→c_fusion |
-| L8 | LFA跨模态 | 语言引导的跨模态注意力 |
-| L9 | 质量门控融合 | QualityGateFusion |
-| L10 | 最终预测 | proj+残差+LN→output |
+| L2 | 语言引导交互 | l-self + v←l + a←l + 共享FFN (1层) |
+| L3 | 残差分解 | SharedExtractor→c, 标量gate, s = h - gate·c |
+| L4 | 迭代精炼 | GatedCrossAttn(默认禁用) |
+| L5 | 门控融合 | s↔c标量门控 + 逐模态预测(logits_l/v/a) |
 
-**总损失**: `task + 0.2*(s_sr + recon + 0.05*ot + 0.05*vicreg)`
+**总损失**: `2.0*main + 0.3*c_aux + 0.2*s_aux + 0.3*(L_l+L_v+L_a) + orth_weight*L_orth`
+
+**当前最佳**: V5 E32单模型: acc_7=43.29, acc_2=84.30, Corr=77.62 (V1基线: 47.08/85.06/78.14)
 
 ## 代码修改注意事项
 
-1. 模型: `trains/singleTask/model/DLF.py` (类名仍为DLF)
-2. 模块: `trains/singleTask/model/cmda_modules.py`
-3. 训练逻辑: `trains/singleTask/DLF.py`
+1. 模型: `trains/singleTask/model/DLF_idr.py`
+2. 模块: `trains/singleTask/model/idr_modules.py`
+3. 训练逻辑: `trains/singleTask/DLF_idr.py`
 4. 配置: `config/config.json`
-5. 框架更新后同步更新 `docs/CMDA-Net-DataFlow.md`
+5. 验证脚本: `test_idr.py`
+6. 文档更新: `progress_new_IDR_V6.md` 和 `project_IDR_V6.md`

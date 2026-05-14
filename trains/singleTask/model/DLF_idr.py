@@ -1,16 +1,17 @@
 """
-IDR V5: Interact-Decompose-Fuse 架构
-=====================================
-V3→V5关键改进 (方案B):
-B1. 标量Gate + 去LayerNorm: 3个可学习标量替代15K参数gate, s=h-gate·c无LayerNorm
-B2. 语言引导交互: l-self + v←l + a←l 替代全交叉注意力, 共享FFN
-B3. 门控融合: 4个标量门控替代4个MHA, 参数71K→31K
+IDR V6: Interact-Decompose-Fuse 架构 (逐模态监督)
+==================================================
+V5→V6关键改进:
+1. 逐模态特有预测: 每个s流独立预测头(logits_l/v/a) → 直接梯度信号防衰减
+2. Modality Dropout: 训练时随机丢弃音频/视觉 → 增强跨模态鲁棒性
+3. SWA起始E5→E10: 排除最差早期epoch
 
-数据流 (4层):
+数据流:
 L1  特征提取            BERT + Conv1d投影
 L2  语言引导交互         l-self + v←l + a←l + 共享FFN
-L3  残差分解            SharedExtractor→c, s=h-gate⊙c (标量gate, 无LayerNorm)
-L5  门控融合            标量门控s↔c双向信息交换+MLP预测
+  [Modality Dropout]    随机丢弃A/V (仅训练)
+L3  残差分解            SharedExtractor→c, s=h-gate⊙c
+L5  门控融合            标量门控+逐模态预测+MLP
 """
 
 import torch
@@ -104,6 +105,9 @@ class DLF_IDR(nn.Module):
         # ========== 正交正则权重 ==========
         self.orth_weight = getattr(args, 'idr_orth_weight', 0.1)
 
+        # ========== V6: Modality Dropout (增强跨模态鲁棒性) ==========
+        self.modality_dropout = getattr(args, 'idr_modality_dropout', 0.1)
+
         # ========== Mixup (V3: broken Mixup, 对抗训练式正则) ==========
         self.mixup_alpha = getattr(args, 'idr_mixup_alpha', 0.2)
 
@@ -156,23 +160,30 @@ class DLF_IDR(nn.Module):
         h_v = proj_x_v.permute(2, 0, 1)
         h_a = proj_x_a.permute(2, 0, 1)
 
-        # ========== L2: 语言引导交互 (V5 B2) ==========
+        # ========== L2: 语言引导交互 ==========
         h_l, h_v, h_a = self.cross_modal_interaction(h_l, h_v, h_a)
-        
-        # V3: Mixup正则 (在L2输出上, L3分解之前)
+
+        # V6: Modality Dropout — 训练时随机丢弃A/V, 增强跨模态鲁棒性
+        if self.training and self.modality_dropout > 0:
+            if torch.rand(1).item() < self.modality_dropout:
+                h_v = torch.zeros_like(h_v)
+            if torch.rand(1).item() < self.modality_dropout:
+                h_a = torch.zeros_like(h_a)
+
+        # Mixup正则 (在L2输出上, L3分解之前)
         h_l, h_v, h_a = self._feature_mixup(h_l, h_v, h_a)
 
-        # ========== L3: 残差分解 (V5 B1: 标量gate, 无LayerNorm) ==========
+        # ========== L3: 残差分解 (标量gate, 无LayerNorm) ==========
         s_l, s_v, s_a, c, decompose_gate_info, recon_loss = self.residual_decomposition(h_l, h_v, h_a)
 
-        # ========== L4: 迭代精炼 (V3: 默认跳过) ==========
+        # ========== L4: 迭代精炼 (默认跳过) ==========
         if self.iterative_refinement.num_iters > 0:
             s_l, s_v, s_a, c, refine_gate_info = self.iterative_refinement(s_l, s_v, s_a, c)
         else:
             refine_gate_info = {}
 
-        # ========== L5: 门控融合 (V5 B3) ==========
-        output_logit, logits_c, logits_s = self.attention_fusion(s_l, s_v, s_a, c)
+        # ========== L5: 门控融合 (V6: 逐模态预测) ==========
+        output_logit, logits_c, logits_s, logits_l, logits_v, logits_a = self.attention_fusion(s_l, s_v, s_a, c)
 
         # ========== 正交正则 (V3: |cos|替代cos²) ==========
         orth_loss = orth_regularization(s_l, s_v, s_a, c)
@@ -186,6 +197,9 @@ class DLF_IDR(nn.Module):
             'output_logit': output_logit,
             'logits_c': logits_c,
             'logits_s': logits_s,
+            'logits_l': logits_l,
+            'logits_v': logits_v,
+            'logits_a': logits_a,
             'orth_loss': orth_loss,
             'recon_loss': recon_loss,
             's_l': s_l, 's_v': s_v, 's_a': s_a, 'c': c,

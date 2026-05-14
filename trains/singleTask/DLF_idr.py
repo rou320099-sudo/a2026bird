@@ -1,17 +1,14 @@
 """
-IDR 训练循环: Interact-Decompose-Fuse 的训练逻辑
-================================================
-架构:
-B1. 标量Gate (3个Parameter) + 去LayerNorm
-B2. 语言引导交互 (l-self + v←l + a←l + 共享FFN)
-B3. 门控融合 (标量门控替代MHA, 71K→31K)
-
-模型选择: 单KeyEval tracking (同原始DLF)
-最终结果: SWA等权平均 → 单一SWA-TEST输出
+IDR V6 训练循环: Interact-Decompose-Fuse 的训练逻辑
+====================================================
+V5→V6关键改进:
+1. 逐模态特有预测: logits_l/v/a → 每个s流独立梯度信号, 防止s衰减
+2. Modality Dropout: 训练时随机丢弃A/V (10%), 增强跨模态鲁棒性
+3. SWA起始E5→E10: 排除最差早期epoch
 
 损失函数:
-L = 2.0 × L_task(output) + 0.3 × L_task(logits_c) + 0.2 × L_task(logits_s)
-    + orth_weight × L_orth (渐进式, |cos|版)
+L = 2.0 × L_main + 0.3 × L_c + 0.2 × L_s + 0.3 × (L_l + L_v + L_a)
+    + orth_weight × L_orth
 """
 
 import logging
@@ -204,6 +201,7 @@ class DLF_IDR():
             loss_orth_sum = 0.0
             loss_c_aux_sum = 0.0
             loss_s_aux_sum = 0.0
+            loss_specific_sum = 0.0
             loss_main_sum = 0.0
             loss_recon_sum = 0.0
 
@@ -232,12 +230,17 @@ class DLF_IDR():
                     output = model[0](text, audio, vision)
 
                     # ========== 任务损失 ==========
-                    # V5: broken Mixup只混合特征不混合标签, 无需特殊处理
                     loss_main = self.criterion(output['output_logit'], labels)
                     loss_c_aux = self.criterion(output['logits_c'], labels)
                     loss_s_aux = self.criterion(output['logits_s'], labels)
+                    # V6: 逐模态特有监督 — 每个s流独立的梯度路径, 防止s衰减
+                    loss_l_specific = self.criterion(output['logits_l'], labels)
+                    loss_v_specific = self.criterion(output['logits_v'], labels)
+                    loss_a_specific = self.criterion(output['logits_a'], labels)
+                    loss_specific = loss_l_specific + loss_v_specific + loss_a_specific
 
-                    loss_task = 2.0 * loss_main + 0.3 * loss_c_aux + 0.2 * loss_s_aux
+                    loss_task = (2.0 * loss_main + 0.3 * loss_c_aux + 0.2 * loss_s_aux
+                                 + 0.3 * loss_specific)
 
                     # ========== 正交正则 (|cos|版, 渐进式) ==========
                     orth_loss = output.get('orth_loss', 0)
@@ -258,6 +261,7 @@ class DLF_IDR():
                     loss_orth_sum += orth_loss.item() if isinstance(orth_loss, torch.Tensor) else 0
                     loss_c_aux_sum += loss_c_aux.item()
                     loss_s_aux_sum += loss_s_aux.item()
+                    loss_specific_sum += loss_specific.item()
                     loss_recon_sum += recon_loss.item() if isinstance(recon_loss, torch.Tensor) else 0
 
                     # gate监控
@@ -305,14 +309,14 @@ class DLF_IDR():
             n_batches = len(dataloader['train'])
             logger.info(
                 f">> Epoch: {epochs} "
-                f"TRAIN-(IDR-V5) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
+                f"TRAIN-(IDR-V6) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
                 f">> total_loss: {round(train_loss, 4)} "
                 f"task: {round(loss_task_sum / n_batches, 4)} "
                 f"main: {round(loss_main_sum / n_batches, 4)} "
                 f"c_aux: {round(loss_c_aux_sum / n_batches, 4)} "
                 f"s_aux: {round(loss_s_aux_sum / n_batches, 4)} "
+                f"specific: {round(loss_specific_sum / n_batches, 4)} "
                 f"orth(w={round(orth_weight, 4)}): {round(loss_orth_sum / n_batches, 4)} "
-                f"recon(w={round(recon_weight, 4)}): {round(loss_recon_sum / n_batches, 4)} "
                 f"{dict_to_str(train_results)}"
             )
 
@@ -415,7 +419,7 @@ class DLF_IDR():
 
         eval_results = self.metrics(pred, true)
         eval_results["Loss"] = round(eval_loss, 4)
-        logger.info(f"{mode}-(IDR-V5) >> {dict_to_str(eval_results)}")
+        logger.info(f"{mode}-(IDR-V6) >> {dict_to_str(eval_results)}")
 
         if return_sample_results:
             eval_results["Ids"] = ids

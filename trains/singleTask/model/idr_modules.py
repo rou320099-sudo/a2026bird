@@ -323,33 +323,29 @@ class IterativeRefinement(nn.Module):
 
 class GatedFusion(nn.Module):
     """
-    V5 B3: 门控融合替代交叉注意力融合
+    V6: 门控融合 + 逐模态特有预测
 
-    替代V3的CrossAttentionFusion (4个MHA, 71K参数):
-    - 注意力池化 (保留): [S,B,D] → [B,D]×4
-    - s↔c 门控信息交换: 标量门控替代MHA交叉注意力
-      · s_m_enriched = s_m + σ(Linear(cat(s_m, c))) ⊙ c
-      · c_enriched = c + σ(Linear(cat(c, s_pooled))) ⊙ s_pooled
-    - concat + MLP → output
+    相比V5 B3:
+    - s↔c 门控信息交换 (保留)
+    - concat + MLP → output (保留)
+    - 新增: 每模态特有预测头 (logits_l/v/a) → 直接监督每个s流
 
-    参数: ~31K (vs V3的71K, 减少56%)
+    参数: ~35K (vs V5的31K, 增4K用于3个模态预测头)
     """
     def __init__(self, embed_dim, output_dim=1, dropout=0.5):
         super().__init__()
         self.embed_dim = embed_dim
 
-        # 序列注意力池化: 学习每个时间步的重要性
+        # 序列注意力池化
         self.attn_pool_l = nn.Linear(embed_dim, 1)
         self.attn_pool_v = nn.Linear(embed_dim, 1)
         self.attn_pool_a = nn.Linear(embed_dim, 1)
         self.attn_pool_c = nn.Linear(embed_dim, 1)
 
-        # V5 B3: 标量门控 (替代4个MHA)
-        # s_m从c获取共享上下文: s_m += σ(Linear(cat(s_m, c))) * c
+        # 标量门控
         self.gate_s_l = nn.Linear(embed_dim * 2, 1)
         self.gate_s_v = nn.Linear(embed_dim * 2, 1)
         self.gate_s_a = nn.Linear(embed_dim * 2, 1)
-        # c从s获取特有细节: c += σ(Linear(cat(c, mean(s)))) * mean(s)
         self.gate_c = nn.Linear(embed_dim * 2, 1)
 
         # 最终预测 MLP
@@ -362,22 +358,34 @@ class GatedFusion(nn.Module):
         self.c_proj = nn.Linear(embed_dim, embed_dim)
         self.c_out = nn.Linear(embed_dim, output_dim)
 
-        # s辅助预测
+        # s辅助预测 (3路合并)
         self.s_proj = nn.Linear(embed_dim * 3, embed_dim)
         self.s_out = nn.Linear(embed_dim, output_dim)
 
+        # V6: 逐模态特有预测 (每个s流独立的梯度路径)
+        self.l_out = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim // 2),
+            nn.GELU(),
+            nn.Linear(embed_dim // 2, output_dim),
+        )
+        self.v_out = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim // 2),
+            nn.GELU(),
+            nn.Linear(embed_dim // 2, output_dim),
+        )
+        self.a_out = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim // 2),
+            nn.GELU(),
+            nn.Linear(embed_dim // 2, output_dim),
+        )
+
     def _attention_pool(self, x, attn_weight):
-        """注意力池化: x [S, B, D] → pooled [B, D]"""
-        scores = attn_weight(x).squeeze(-1)  # [S, B]
-        weights = F.softmax(scores, dim=0)    # [S, B]
-        pooled = (x * weights.unsqueeze(-1)).sum(dim=0)  # [B, D]
+        scores = attn_weight(x).squeeze(-1)
+        weights = F.softmax(scores, dim=0)
+        pooled = (x * weights.unsqueeze(-1)).sum(dim=0)
         return pooled
 
     def forward(self, s_l, s_v, s_a, c):
-        """
-        输入: s_l, s_v, s_a, c [S, B, D]
-        输出: output_logit, logits_c, logits_s (all [B, 1])
-        """
         # 1. 注意力池化: [S,B,D] → [B,D]
         s_l_p = self._attention_pool(s_l, self.attn_pool_l)
         s_v_p = self._attention_pool(s_v, self.attn_pool_v)
@@ -385,8 +393,7 @@ class GatedFusion(nn.Module):
         c_p = self._attention_pool(c, self.attn_pool_c)
 
         # 2. s↔c 门控信息交换
-        # s_m从c获取共享上下文
-        gate_l_val = torch.sigmoid(self.gate_s_l(torch.cat([s_l_p, c_p], dim=-1)))  # [B, 1]
+        gate_l_val = torch.sigmoid(self.gate_s_l(torch.cat([s_l_p, c_p], dim=-1)))
         s_l_enriched = s_l_p + gate_l_val * c_p
 
         gate_v_val = torch.sigmoid(self.gate_s_v(torch.cat([s_v_p, c_p], dim=-1)))
@@ -395,13 +402,12 @@ class GatedFusion(nn.Module):
         gate_a_val = torch.sigmoid(self.gate_s_a(torch.cat([s_a_p, c_p], dim=-1)))
         s_a_enriched = s_a_p + gate_a_val * c_p
 
-        # c从s均值获取特有细节
         s_pooled = (s_l_enriched + s_v_enriched + s_a_enriched) / 3.0
         gate_c_val = torch.sigmoid(self.gate_c(torch.cat([c_p, s_pooled], dim=-1)))
         c_enriched = c_p + gate_c_val * s_pooled
 
-        # 3. 融合: 拼接 + MLP
-        fused = torch.cat([s_l_enriched, s_v_enriched, s_a_enriched, c_enriched], dim=-1)  # [B, 4D]
+        # 3. 融合预测
+        fused = torch.cat([s_l_enriched, s_v_enriched, s_a_enriched, c_enriched], dim=-1)
         fused = F.gelu(self.proj(fused))
         fused = F.dropout(fused, p=self.dropout, training=self.training)
         fused = self.norm(fused)
@@ -410,11 +416,16 @@ class GatedFusion(nn.Module):
         # 4. c辅助预测
         logits_c = self.c_out(F.gelu(self.c_proj(c_enriched)))
 
-        # 5. s辅助预测
+        # 5. s辅助预测 (3路合并)
         s_cat = torch.cat([s_l_enriched, s_v_enriched, s_a_enriched], dim=-1)
         logits_s = self.s_out(F.gelu(self.s_proj(s_cat)))
 
-        return output, logits_c, logits_s
+        # 6. V6: 逐模态特有预测 — 每个s流直接监督
+        logits_l = self.l_out(s_l_p)  # 仅从文本特有特征预测
+        logits_v = self.v_out(s_v_p)  # 仅从视觉特有特征预测
+        logits_a = self.a_out(s_a_p)  # 仅从音频特有特征预测
+
+        return output, logits_c, logits_s, logits_l, logits_v, logits_a
 
 
 # ============================================================
