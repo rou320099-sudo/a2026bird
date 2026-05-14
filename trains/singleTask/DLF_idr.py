@@ -1,15 +1,17 @@
 """
-IDR V5 训练循环: Interact-Decompose-Fuse 的训练逻辑
-=====================================================
-V3→V5关键改进 (方案B):
-B1. 标量Gate (3个Parameter) + 去LayerNorm → gate梯度信号更强
+IDR 训练循环: Interact-Decompose-Fuse 的训练逻辑
+================================================
+架构:
+B1. 标量Gate (3个Parameter) + 去LayerNorm
 B2. 语言引导交互 (l-self + v←l + a←l + 共享FFN)
 B3. 门控融合 (标量门控替代MHA, 71K→31K)
+
+模型选择: 单KeyEval tracking (同原始DLF)
+最终结果: SWA等权平均 → 单一SWA-TEST输出
 
 损失函数:
 L = 2.0 × L_task(output) + 0.3 × L_task(logits_c) + 0.2 × L_task(logits_s)
     + orth_weight × L_orth (渐进式, |cos|版)
-    + recon_weight × L_recon (恒为0, V5无需重建约束)
 """
 
 import logging
@@ -168,10 +170,9 @@ class DLF_IDR():
         max_epochs = self.args.early_stop * 6
         scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
 
-        # V5: SWA EMA设置
+        # SWA: 等权平均 (标准SWA, 非EMA)
         use_swa = getattr(self.args, 'idr_use_swa', True)
         swa_start = getattr(self.args, 'idr_swa_start', 5)
-        swa_decay = getattr(self.args, 'idr_swa_decay', 0.99)
         swa_model = None
         swa_n = 0
         if use_swa:
@@ -179,7 +180,7 @@ class DLF_IDR():
             swa_model.eval()
             for p in swa_model.parameters():
                 p.requires_grad = False
-            logger.info(f"V5 SWA-EMA: 启用, 从Epoch {swa_start}开始, decay={swa_decay}")
+            logger.info(f"SWA: 启用等权平均, 从Epoch {swa_start}开始")
 
         epochs, best_epoch = 0, 0
         if return_epoch_results:
@@ -188,11 +189,6 @@ class DLF_IDR():
                 'valid': [],
                 'test': []
             }
-        # 双tracking: 同时追踪best-Corr和best-Loss
-        best_val_corr = -1.0
-        best_val_loss = 1e8
-        best_epoch_corr = 0
-        best_epoch_loss = 0
         min_or_max = 'min' if self.args.KeyEval in ['Loss'] else 'max'
         best_valid = 1e8 if min_or_max == 'min' else 0
         min_delta = getattr(self.args, 'early_stop_min_delta', 1e-4)
@@ -295,12 +291,12 @@ class DLF_IDR():
                 if not left_epochs:
                     optimizer.step()
 
-            # V5: SWA-EMA更新 (指数移动平均, 近期epoch权重更大)
+            # SWA: 等权平均 swa = (swa*n + model) / (n+1)
             if use_swa and epochs >= swa_start:
                 with torch.no_grad():
                     swa_n += 1
                     for swa_p, model_p in zip(swa_model.parameters(), model[0].parameters()):
-                        swa_p.data.mul_(swa_decay).add_(model_p.data, alpha=1.0 - swa_decay)
+                        swa_p.data.mul_(swa_n - 1).add_(model_p.data).div_(swa_n)
 
             train_loss = train_loss / len(dataloader['train'])
             pred, true = torch.cat(y_pred), torch.cat(y_true)
@@ -351,19 +347,7 @@ class DLF_IDR():
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
 
-            # 双tracking: 分别追踪best-Corr和best-Loss
-            val_corr = val_results.get('Corr', -1.0)
-            val_loss = val_results.get('Loss', 1e8)
-            if val_corr > best_val_corr:
-                best_val_corr = val_corr
-                best_epoch_corr = epochs
-                torch.save(model[0].state_dict(), f'./pt/DLF_IDR_{self.args.dataset_name}_best_corr.pth')
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                best_epoch_loss = epochs
-                torch.save(model[0].state_dict(), f'./pt/DLF_IDR_{self.args.dataset_name}_best_loss.pth')
-
-            # save best model (KeyEval指标, 用于early stop)
+            # save best model (KeyEval指标, 单tracking)
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
@@ -382,36 +366,19 @@ class DLF_IDR():
                 epoch_results['test'].append(test_results)
             # early stop
             if epochs - best_epoch >= self.args.early_stop:
-                logger.info(f"V5 Early Stop: KeyEval={self.args.KeyEval}, "
-                           f"best_epoch={best_epoch}, best_val={best_valid:.4f}, "
-                           f"best_corr_epoch={best_epoch_corr}, best_loss_epoch={best_epoch_loss}")
+                logger.info(f"Early Stop: KeyEval={self.args.KeyEval}, "
+                           f"best_epoch={best_epoch}, best_val={best_valid:.4f}")
 
-                # 1) CUR-TEST: 当前模型(参考, 可能已过拟合)
-                cur_test_results = self.do_test(model[0], dataloader['test'], mode="CUR-TEST")
-
-                # 2) BEST-Corr-TEST: 加载VAL-Corr最优checkpoint
-                best_corr_path = f'./pt/DLF_IDR_{self.args.dataset_name}_best_corr.pth'
-                logger.info(f"V5: 加载best-Corr模型(epoch={best_epoch_corr}, val_corr={best_val_corr:.4f})")
-                model[0].load_state_dict(torch.load(best_corr_path, map_location=self.args.device, weights_only=True))
-                best_corr_test = self.do_test(model[0], dataloader['test'], mode="BEST-Corr-TEST")
-
-                # 3) BEST-Loss-TEST: 加载VAL-Loss最优checkpoint
-                best_loss_path = f'./pt/DLF_IDR_{self.args.dataset_name}_best_loss.pth'
-                logger.info(f"V5: 加载best-Loss模型(epoch={best_epoch_loss}, val_loss={best_val_loss:.4f})")
-                model[0].load_state_dict(torch.load(best_loss_path, map_location=self.args.device, weights_only=True))
-                best_loss_test = self.do_test(model[0], dataloader['test'], mode="BEST-Loss-TEST")
-
-                # 4) SWA-TEST: EMA权重平均模型 (主要结果)
+                # SWA-TEST: 等权平均模型 (唯一结果)
                 if use_swa and swa_n > 0:
-                    logger.info(f"V5 SWA-EMA: swa_n={swa_n}, decay={swa_decay}")
-                    swa_test_results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
+                    logger.info(f"SWA: swa_n={swa_n} epochs (E{swa_start}-E{epochs}), equal-weight avg")
+                    results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
                 else:
-                    swa_test_results = cur_test_results
+                    results = self.do_test(model[0], dataloader['test'], mode="TEST")
 
-                # 返回SWA结果(主要)用于run.py保存CSV
                 if return_epoch_results:
                     return epoch_results
-                return swa_test_results
+                return results
 
     def do_test(self, model, dataloader, mode="VAL", return_sample_results=False):
 

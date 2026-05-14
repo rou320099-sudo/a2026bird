@@ -145,7 +145,7 @@ def _run(args, num_workers=4, is_tune=False, from_sena=False):
     #train
     else:
         swa_results = trainer.do_train(model, dataloader, return_epoch_results=from_sena)
-        # V5: do_train返回SWA-TEST结果(主要指标), 无需额外TEST
+        # do_train返回SWA-TEST结果, 无需额外TEST
         if swa_results is not None:
             results = swa_results
         else:
