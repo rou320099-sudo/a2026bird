@@ -29,7 +29,7 @@ def create_mock_args():
     args['text_dropout'] = 0.3
     args['attn_dropout'] = 0.2
     args['output_dropout'] = 0.5
-    args['idr_num_interaction_layers'] = 1
+    args['idr_num_interaction_layers'] = 2
     args['idr_orth_weight'] = 0.1
     args['idr_forget_gate_bias'] = 1.0
     args['idr_recon_weight'] = 0.5
