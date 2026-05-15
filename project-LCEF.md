@@ -8,38 +8,45 @@
 
 | 指标 | DLF V1 基线 | 目标值 | 当前最佳 | 差距 |
 |------|-----------|--------|---------|------|
-| acc_7 | 47.08 | ≥49.08 | 41.55 (E16 TEST) | -7.53 |
-| acc_2 | 85.06 | ≥87.06 | 84.15 (E16 TEST) | -2.91 |
-| Corr | 78.14 | ≥80.14 | 75.90 (E17 TEST) | -4.24 |
+| acc_7 | 47.08 | ≥49.08 | 42.42 (v2 E34 TEST) | -4.66 |
+| acc_2 | 85.06 | ≥87.06 | 84.15 (v1.0 E16 TEST) | -2.91 |
+| Corr | 78.14 | ≥80.14 | 77.13 (v2 E10 TEST, no SWA) | -1.01 |
 
-## 项目框架流程
+## 项目框架流程 (v2)
 
 ```
 L1 特征提取              BERT(冻结前9层) + Conv1d投影
     text[768]→[50]  audio[5]→[50]  video[20]→[50]
                          ↓
-L2 语言引导交互           l-self + v←l(ForgetGate) + a←l(ForgetGate) + 共享FFN
+L2 语言引导交互 (×2层)   l-self + v←l(ForgetGate) + a←l(ForgetGate) + 共享FFN
     CMGA Forget Gate: g = σ(W·[h, attn_out] + 1.0)  初始保留~73%交互
-    [Modality Dropout p=0.25]  独立随机丢弃A/V
-    [Broken Mixup α=0.2]       仅混合特征,不混合标签
+    层间 residual: h = h + layer(h)  (梯度稳定, 2层~103K)
+    [Modality Dropout p=0.15]  独立随机丢弃A/V
+    [Broken Mixup α=0]  关闭 (v2诊断确认过强正则)
                          ↓
 L3 特征解耦 (FDM)        投影分离 Relevant(语言相关) + Irrelevant(无关噪声)
     rel_m = LayerNorm(W_rel·h_m)   eye init → rel≈h 初始成立
     irr_m = W_irr·h_m              near-zero init → irr≈0 初始
     约束: orth=|cos(rel,irr)|→0, recon=MSE(rel+irr,h)→0
                          ↓
-L4 语言中心增强           文本自增强 + V/A被语言单向引导 + ForgetGate + 共享FFN
+L4 语言中心增强 (×2层)    文本自增强 + V/A被语言单向引导 + ForgetGate + 共享FFN
     l_enh = SelfAttn(l_rel) + FFN
     v_enh = CrossAttn(Q=v_rel, KV=l_rel) + ForgetGate + FFN
     a_enh = CrossAttn(Q=a_rel, KV=l_rel) + ForgetGate + FFN
+    层间 residual (与L2对称, 2层~103K)
                          ↓
-L5 门控融合预测           注意力池化 → 标量门控信息交换 → 4路拼接 → MLP→output
-    s_pool = AttnPool(rel)  [46,B,50]→[B,50]
-    s_enh = s_pool + gate·s_mean  (标量门控,4路)
+L5 跨注意力融合 (v2)      Cross-Attention Pooling → 标量门控 → 4路拼接 → MLP→output
+    s_l_p = CrossAttn(Q=s_l, KV=concat(s_v,s_a)) + pool  语言查视觉+音频
+    s_v_p = CrossAttn(Q=s_v, KV=s_l) + pool              视觉查语言
+    s_a_p = CrossAttn(Q=s_a, KV=s_l) + pool              音频查语言
+    s_c_p = CrossAttn(Q=s_mean, KV=concat(s_l,s_v,s_a)) + pool  共享查全模态
+    s_enh = s_pool + gate·s_c_p  (标量门控,4路, ~72K)
     fused = [s_l || s_v || s_a || s_c] → MLP → output
     aux   = [s_l || s_v || s_a || s_c] → MLP → aux_output
                          ↓
-    损失 = 2.0*L_main + 0.3*L_aux + orth_weight*L_orth + 0.5*L_recon
+    损失 = 2.5*L_main + 0.3*L_aux + orth_weight*L_orth + 0.3*L_recon
+    Scheduler: ReduceLROnPlateau (Val Corr 3epoch不提升→lr×0.5)
+    SWA: E15起始 等权平均, Label Smoothing: 0.05
 ```
 
 ## 与IDR V6的关键区别
@@ -51,7 +58,7 @@ L5 门控融合预测           注意力池化 → 标量门控信息交换 →
 | 无关成分 | s必须保留用于预测 | irr主动丢弃 |
 | 增强方向 | s↔c双向门控 | 语言→非语言单向引导 |
 | 预测头 | 6个(main+c_aux+s_aux+l+v+a) | 2个(main+aux) |
-| 参数量 | ~298K | ~348K |
+| 参数量 | ~298K | ~492K (v2) |
 
 ## 核心创新点
 

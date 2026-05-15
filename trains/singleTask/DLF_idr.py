@@ -16,13 +16,11 @@ L = 2.5*L_main + 0.3*L_aux
 """
 
 import logging
-import math
 import copy
 import numpy as np
 import torch
 import torch.nn as nn
 from torch import optim
-from torch.optim.lr_scheduler import LambdaLR
 from tqdm import tqdm
 from ..utils import MetricsTop, dict_to_str
 
@@ -56,7 +54,7 @@ class LabelSmoothingL1Loss(nn.Module):
 class DLF_IDR():
     def __init__(self, args):
         self.args = args
-        label_smoothing = getattr(args, 'idr_label_smoothing', 0.1)
+        label_smoothing = getattr(args, 'idr_label_smoothing', 0.05)
         self.criterion = LabelSmoothingL1Loss(smoothing=label_smoothing)
         self.metrics = MetricsTop(args.train_mode).getMetics(args.dataset_name)
         self.MSE = MSE()
@@ -106,19 +104,12 @@ class DLF_IDR():
                     f"other参数={len(other_params)}, BERT参数={len(bert_params)}")
         return optimizer
 
-    def _build_scheduler(self, optimizer, dataloader, warmup_epochs=3, total_epochs=50):
-        """Warmup + CosineDecay 调度器"""
-        warmup_epochs = 2 if self.args.dataset_name == 'mosei' else 3
-
-        def warmup_cosine_decay(epoch):
-            if epoch < warmup_epochs:
-                return 0.1 + 0.9 * epoch / warmup_epochs
-            else:
-                progress = (epoch - warmup_epochs) / max(1, total_epochs - warmup_epochs)
-                return 0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * progress))
-
-        scheduler = LambdaLR(optimizer, lr_lambda=warmup_cosine_decay)
-        logger.info(f"LCEF调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
+    def _build_scheduler(self, optimizer):
+        """ReduceLROnPlateau: Val Corr 连续3 epoch 不提升 → lr×0.5"""
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode='max', factor=0.5, patience=3, verbose=True
+        )
+        logger.info(f"LCEF调度器: ReduceLROnPlateau (mode=max, factor=0.5, patience=3)")
         return scheduler
 
     def _get_orth_weight(self, epoch):
@@ -175,12 +166,11 @@ class DLF_IDR():
         model = net
 
         optimizer = self._build_optimizer(model[0])
-        max_epochs = self.args.early_stop * 6
-        scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
+        scheduler = self._build_scheduler(optimizer)
 
-        # SWA: 等权平均
+        # SWA: 等权平均 (v2: 延后至 E15 确保只平均成熟模型)
         use_swa = getattr(self.args, 'idr_use_swa', True)
-        swa_start = getattr(self.args, 'idr_swa_start', 10)
+        swa_start = getattr(self.args, 'idr_swa_start', 15)
         swa_model = None
         swa_n = 0
         if use_swa:
@@ -325,7 +315,7 @@ class DLF_IDR():
             val_results = self.do_test(model[0], dataloader['valid'], mode="VAL")
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
             cur_valid = val_results[self.args.KeyEval]
-            scheduler.step()
+            scheduler.step(cur_valid)
 
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
@@ -334,11 +324,16 @@ class DLF_IDR():
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
-                model_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '.pth'
-                torch.save(model[0].state_dict(), model_save_path)
+                # 保存best_epoch权重 (通用路径)
+                best_model_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best.pth'
+                torch.save(model[0].state_dict(), best_model_path)
+                # 保存带epoch编号的best权重 (便于回溯)
+                best_model_epoch_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best_E' + str(epochs) + '.pth'
+                torch.save(model[0].state_dict(), best_model_epoch_path)
                 if use_swa and swa_n > 0:
                     swa_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '_swa.pth'
                     torch.save(swa_model.state_dict(), swa_save_path)
+                logger.info(f"   Best model saved: E{epochs}, Val_{self.args.KeyEval}={best_valid:.4f}")
 
             if return_epoch_results:
                 train_results["Loss"] = train_loss
@@ -352,16 +347,27 @@ class DLF_IDR():
                 logger.info(f"Early Stop: KeyEval={self.args.KeyEval}, "
                            f"best_epoch={best_epoch}, best_val={best_valid:.4f}")
 
-                # SWA-TEST
+                # ========== BEST-TEST: 加载best_epoch权重测试 ==========
+                best_model_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best.pth'
+                logger.info(f"BEST-TEST: loading best_epoch(E{best_epoch}) weights from {best_model_path}")
+                best_state = torch.load(best_model_path, map_location=self.args.device)
+                best_model = copy.deepcopy(model[0])
+                best_model.load_state_dict(best_state)
+                best_model.eval()
+                best_results = self.do_test(best_model, dataloader['test'], mode="BEST-TEST")
+                logger.info(f">> BEST-TEST(E{best_epoch}) results saved.")
+
+                # ========== SWA-TEST ==========
                 if use_swa and swa_n > 0:
                     logger.info(f"SWA: swa_n={swa_n} epochs (E{swa_start}-E{epochs}), equal-weight avg")
-                    results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
+                    swa_results = self.do_test(swa_model, dataloader['test'], mode="SWA-TEST")
                 else:
-                    results = self.do_test(model[0], dataloader['test'], mode="TEST")
+                    swa_results = None
+                    logger.info(f"SWA not triggered (swa_start={swa_start}, swa_n={swa_n})")
 
                 if return_epoch_results:
                     return epoch_results
-                return results
+                return best_results
 
     def do_test(self, model, dataloader, mode="VAL", return_sample_results=False):
 

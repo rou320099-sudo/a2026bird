@@ -30,7 +30,7 @@ from .idr_modules import (
     LanguageGuidedInteraction,
     FeatureDisentanglement,
     LanguageCentricEnhancement,
-    GatedFusion,
+    CrossAttentionFusion,
     disen_orth_loss,
     disen_recon_loss,
 )
@@ -96,15 +96,18 @@ class DLF_IDR(nn.Module):
         )
 
         # ========== L4: 语言中心增强 (替代 IterativeRefinement) ==========
+        num_enhance_layers = getattr(args, 'idr_num_interaction_layers', 1)
         self.language_centric_enhancement = LanguageCentricEnhancement(
             embed_dim=self.d_l, num_heads=nheads,
             dropout=attn_dropout, forget_gate_bias=forget_gate_bias,
+            num_layers=num_enhance_layers,
         )
 
-        # ========== L5: 门控融合 (简化版, 无逐模态预测头) ==========
+        # ========== L5: 跨注意力融合 (CrossAttentionFusion v2) ==========
         fusion_dropout = getattr(args, 'output_dropout', 0.5)
-        self.gated_fusion = GatedFusion(
-            embed_dim=self.d_l, output_dim=1, dropout=fusion_dropout
+        self.gated_fusion = CrossAttentionFusion(
+            embed_dim=self.d_l, output_dim=1, dropout=fusion_dropout,
+            num_heads=nheads, attn_dropout=attn_dropout,
         )
 
         # ========== 解耦约束权重 ==========
