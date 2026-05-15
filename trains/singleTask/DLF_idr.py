@@ -3,26 +3,28 @@ LCEF 训练循环: Language-Centric Enhancement Fusion
 ==================================================
 完全替代 IDR V6 训练逻辑。
 
-核心变化:
-- 去掉逐模态特有损失 (L_l+L_v+L_a) — V6 证明权重过大导致回退
-- 新增解耦重构损失 (recon_loss) — 保证 rel+irr≈h
-- 保留解耦正交损失 (orth_loss) — 保证 rel⊥irr
-- 保留 Broken Mixup + Label Smoothing + output_dropout 正则组合
-- SWA 等权平均, E10 起始
+Run 5 激进改进 (基于知识库 M2CL/DLF/MOC):
+- 新增跨模态对比对齐损失 (contrastive_loss) — 主动拉近 rel_l/rel_v/rel_a
+- 调度器切换: ReduceLROnPlateau → CosineAnnealingWarmRestarts
+- SWA 起始: E15→E10
 
 损失函数:
 L = 2.5*L_main + 0.3*L_aux
     + orth_weight*L_disen_orth + recon_weight*L_disen_recon
+    + contrast_weight*L_contrastive
 """
 
 import logging
 import copy
+import math
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import optim
 from tqdm import tqdm
 from ..utils import MetricsTop, dict_to_str
+from .model.idr_modules import cross_modal_contrastive_loss
 
 
 logger = logging.getLogger('MMSA')
@@ -105,11 +107,13 @@ class DLF_IDR():
         return optimizer
 
     def _build_scheduler(self, optimizer):
-        """ReduceLROnPlateau: Val Corr 连续3 epoch 不提升 → lr×0.5"""
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='max', factor=0.5, patience=3, verbose=True
+        """CosineAnnealingWarmRestarts: 周期性重启, 更充分探索loss landscape"""
+        T_0 = getattr(self.args, 'idr_cosine_T0', 10)
+        T_mult = getattr(self.args, 'idr_cosine_Tmult', 2)
+        scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            optimizer, T_0=T_0, T_mult=T_mult, eta_min=1e-6
         )
-        logger.info(f"LCEF调度器: ReduceLROnPlateau (mode=max, factor=0.5, patience=3)")
+        logger.info(f"LCEF调度器: CosineAnnealingWarmRestarts (T_0={T_0}, T_mult={T_mult})")
         return scheduler
 
     def _get_orth_weight(self, epoch):
@@ -168,9 +172,9 @@ class DLF_IDR():
         optimizer = self._build_optimizer(model[0])
         scheduler = self._build_scheduler(optimizer)
 
-        # SWA: 等权平均 (v2: 延后至 E15 确保只平均成熟模型)
+        # SWA: 等权平均 (Run 5: E10起始, 确保不遗漏早期优质模型)
         use_swa = getattr(self.args, 'idr_use_swa', True)
-        swa_start = getattr(self.args, 'idr_swa_start', 15)
+        swa_start = getattr(self.args, 'idr_swa_start', 10)
         swa_model = None
         swa_n = 0
         if use_swa:
@@ -202,6 +206,7 @@ class DLF_IDR():
             loss_aux_sum = 0.0
             loss_orth_sum = 0.0
             loss_recon_sum = 0.0
+            loss_contrast_sum = 0.0
 
             # 诊断指标累加
             diag_sums = {}
@@ -238,14 +243,28 @@ class DLF_IDR():
                     recon_weight = getattr(self.args, 'idr_recon_weight', 0.3)
                     recon_val = recon_weight * recon_val_raw if isinstance(recon_val_raw, torch.Tensor) else 0
 
+                    # ========== 跨模态对比对齐损失 (Run 5 新增, 知识库 M2CL/DLF) ==========
+                    contrast_weight = getattr(self.args, 'idr_contrast_weight', 0.1)
+                    contrast_temp = getattr(self.args, 'idr_contrast_temperature', 0.07)
+                    if contrast_weight > 0:
+                        contrast_val_raw = cross_modal_contrastive_loss(
+                            output['rel_l'], output['rel_v'], output['rel_a'],
+                            temperature=contrast_temp
+                        )
+                        contrast_val = contrast_weight * contrast_val_raw
+                    else:
+                        contrast_val_raw = torch.tensor(0.0, device=labels.device)
+                        contrast_val = torch.tensor(0.0, device=labels.device)
+
                     # ========== 总损失 ==========
-                    combined_loss = loss_task + orth_val + recon_val
+                    combined_loss = loss_task + orth_val + recon_val + contrast_val
 
                     # 监控
                     loss_main_sum += loss_main.item()
                     loss_aux_sum += loss_aux.item()
                     loss_orth_sum += orth_val_raw.item() if isinstance(orth_val_raw, torch.Tensor) else 0
                     loss_recon_sum += recon_val_raw.item() if isinstance(recon_val_raw, torch.Tensor) else 0
+                    loss_contrast_sum += contrast_val_raw.item() if isinstance(contrast_val_raw, torch.Tensor) else 0
 
                     # 诊断指标 (每10个batch计算一次)
                     if diag_count % 10 == 0:
@@ -291,6 +310,7 @@ class DLF_IDR():
                 f"aux: {round(loss_aux_sum / n_batches, 4)} "
                 f"orth(w={round(orth_weight, 4)}): {round(loss_orth_sum / max(1, n_batches), 4)} "
                 f"recon: {round(loss_recon_sum / max(1, n_batches), 4)} "
+                f"contrast(w={round(contrast_weight, 3)}): {round(loss_contrast_sum / max(1, n_batches), 4)} "
                 f"{dict_to_str(train_results)}"
             )
 
@@ -315,7 +335,7 @@ class DLF_IDR():
             val_results = self.do_test(model[0], dataloader['valid'], mode="VAL")
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
             cur_valid = val_results[self.args.KeyEval]
-            scheduler.step(cur_valid)
+            scheduler.step(epochs - 1)
 
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')

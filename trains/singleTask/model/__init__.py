@@ -3,7 +3,8 @@ from .idr_modules import (
     LanguageGuidedInteraction,
     FeatureDisentanglement,
     LanguageCentricEnhancement,
-    GatedFusion,
+    CrossAttentionFusion,
     disen_orth_loss,
     disen_recon_loss,
+    cross_modal_contrastive_loss,
 )

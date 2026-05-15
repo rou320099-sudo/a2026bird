@@ -54,7 +54,10 @@ class LanguageGuidedInteraction(nn.Module):
         输出: h_l', h_v', h_a' [S, B, D]
         """
         for layer in self.layers:
-            h_l, h_v, h_a = layer(h_l, h_v, h_a)
+            h_l_new, h_v_new, h_a_new = layer(h_l, h_v, h_a)
+            h_l = h_l + h_l_new
+            h_v = h_v + h_v_new
+            h_a = h_a + h_a_new
         return h_l, h_v, h_a
 
 
@@ -194,18 +197,8 @@ class FeatureDisentanglement(nn.Module):
 # 3. Language-Centric Enhancement (替代 IterativeRefinement)
 # ============================================================
 
-class LanguageCentricEnhancement(nn.Module):
-    """
-    语言中心增强: 以文本为核心, 增强非文本模态的语言相关信息
-
-    结构:
-    - 文本自增强: self-attention + FFN (语言自我精炼)
-    - 视觉←语言: cross-attention(Q=v_rel, KV=l_rel) + ForgetGate + 共享FFN
-    - 音频←语言: cross-attention(Q=a_rel, KV=l_rel) + ForgetGate + 共享FFN
-
-    理念: 语言是情感的锚点 (来自 DLF), 非文本模态需要语言引导来增强其
-          语言相关成分的表达能力
-    """
+class LanguageCentricEnhancementLayer(nn.Module):
+    """单层语言中心增强: 文本自增强 + V/A←语言增强 + ForgetGate + 共享FFN"""
 
     def __init__(self, embed_dim, num_heads=10, dropout=0.1,
                  forget_gate_bias=1.0):
@@ -245,10 +238,6 @@ class LanguageCentricEnhancement(nn.Module):
         self.a_ffn_norm = nn.LayerNorm(embed_dim)
 
     def forward(self, rel_l, rel_v, rel_a):
-        """
-        输入: rel_l, rel_v, rel_a [S, B, D] (解耦后的相关成分)
-        输出: l_enh, v_enh, a_enh [S, B, D] (增强后的相关特征)
-        """
         # 1. 文本自增强: 语言自我精炼
         l_attn, _ = self.l_self_attn(rel_l, rel_l, rel_l)
         l_enh = self.l_self_norm(rel_l + l_attn)
@@ -269,38 +258,90 @@ class LanguageCentricEnhancement(nn.Module):
         return l_enh, v_enh, a_enh
 
 
-# ============================================================
-# 4. GatedFusion (简化版, 无逐模态预测头)
-# ============================================================
-
-class GatedFusion(nn.Module):
+class LanguageCentricEnhancement(nn.Module):
     """
-    门控融合预测 (简化版)
+    语言中心增强: 以文本为核心, 增强非文本模态的语言相关信息
 
-    相比 V6:
-    - 注意力池化: [S,B,D] → [B,D]
-    - s↔c 标量门控信息交换 (保留)
-    - concat + MLP → output
-    - c_aux + s_aux 辅助预测 (保留)
-    - 移除逐模态预测头 (logits_l/v/a) — V6 证明权重过大导致回退
+    结构 (支持多层, 层间有 residual skip connection):
+    - 文本自增强: self-attention + FFN (语言自我精炼)
+    - 视觉←语言: cross-attention(Q=v_rel, KV=l_rel) + ForgetGate + 共享FFN
+    - 音频←语言: cross-attention(Q=a_rel, KV=l_rel) + ForgetGate + 共享FFN
 
-    参数: ~28K (vs V6的~35K)
+    理念: 语言是情感的锚点 (来自 DLF), 非文本模态需要语言引导来增强其
+          语言相关成分的表达能力
     """
 
-    def __init__(self, embed_dim, output_dim=1, dropout=0.5):
+    def __init__(self, embed_dim, num_heads=10, dropout=0.1,
+                 forget_gate_bias=1.0, num_layers=1):
+        super().__init__()
+        self.num_layers = num_layers
+        self.layers = nn.ModuleList([
+            LanguageCentricEnhancementLayer(
+                embed_dim, num_heads, dropout, forget_gate_bias
+            )
+            for _ in range(num_layers)
+        ])
+
+    def forward(self, rel_l, rel_v, rel_a):
+        """
+        输入: rel_l, rel_v, rel_a [S, B, D] (解耦后的相关成分)
+        输出: l_enh, v_enh, a_enh [S, B, D] (增强后的相关特征)
+        """
+        for layer in self.layers:
+            l_new, v_new, a_new = layer(rel_l, rel_v, rel_a)
+            rel_l = rel_l + l_new
+            rel_v = rel_v + v_new
+            rel_a = rel_a + a_new
+        return rel_l, rel_v, rel_a
+
+
+# ============================================================
+# 4. CrossAttentionFusion (v2: Cross-Attention Pooling)
+# ============================================================
+
+class CrossAttentionFusion(nn.Module):
+    """
+    跨注意力融合预测 (v2 升级: Cross-Attention Pooling)
+
+    相比 v1.1 (独立注意力池化):
+    - s_l_p = CrossAttn(Q=s_l, KV=concat(s_v, s_a))  语言查询视觉+音频
+    - s_v_p = CrossAttn(Q=s_v, KV=s_l)               视觉查询语言
+    - s_a_p = CrossAttn(Q=s_a, KV=s_l)               音频查询语言
+    - s_c_p = CrossAttn(Q=s_mean_seq, KV=concat(s_l, s_v, s_a))  共享查询全模态
+
+    之后保留: 标量 gate 交换 + 4路拼接 + MLP 预测 + aux
+    参数: ~66K (vs v1.1的~31K, +35K 来自4×CrossAttn + 4×pool_proj)
+    """
+
+    def __init__(self, embed_dim, output_dim=1, dropout=0.5, num_heads=10,
+                 attn_dropout=0.1):
         super().__init__()
         self.embed_dim = embed_dim
 
-        # 序列注意力池化
-        self.attn_pool_l = nn.Linear(embed_dim, 1)
-        self.attn_pool_v = nn.Linear(embed_dim, 1)
-        self.attn_pool_a = nn.Linear(embed_dim, 1)
+        # 跨模态交叉注意力 (替代独立 attn_pool)
+        self.cross_attn_l = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=attn_dropout, batch_first=False
+        )
+        self.cross_attn_v = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=attn_dropout, batch_first=False
+        )
+        self.cross_attn_a = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=attn_dropout, batch_first=False
+        )
+        self.cross_attn_c = nn.MultiheadAttention(
+            embed_dim, num_heads, dropout=attn_dropout, batch_first=False
+        )
 
-        # 标量门控: s↔s 信息交换 (3路特有 + 1路"共享"由s均值充当)
+        # 池化投影 (交叉注意力后压缩序列维度)
+        self.pool_proj_l = nn.Linear(embed_dim, 1)
+        self.pool_proj_v = nn.Linear(embed_dim, 1)
+        self.pool_proj_a = nn.Linear(embed_dim, 1)
+        self.pool_proj_c = nn.Linear(embed_dim, 1)
+
+        # 标量门控: s↔s 信息交换 (保留)
         self.gate_s_l = nn.Linear(embed_dim * 2, 1)
         self.gate_s_v = nn.Linear(embed_dim * 2, 1)
         self.gate_s_a = nn.Linear(embed_dim * 2, 1)
-        # 跨模态gate: 用s均值作为"共享"代表, 反哺各模态
         self.gate_c = nn.Linear(embed_dim * 2, 1)
 
         # 最终预测 MLP (4路: 3模态特有 + 1共享)
@@ -325,26 +366,38 @@ class GatedFusion(nn.Module):
         输入: s_l, s_v, s_a [S, B, D] (增强后的语言相关特征)
         输出: output_logit, logits_aux [B, 1]
         """
-        # 1. 注意力池化: [S,B,D] → [B,D]
-        s_l_p = self._attention_pool(s_l, self.attn_pool_l)
-        s_v_p = self._attention_pool(s_v, self.attn_pool_v)
-        s_a_p = self._attention_pool(s_a, self.attn_pool_a)
+        # 1. 跨模态交叉注意力池化: [S,B,D] → [B,D]
+        # 语言查询视觉+音频
+        kv_va = torch.cat([s_v, s_a], dim=0)  # [2S, B, D]
+        s_l_cross, _ = self.cross_attn_l(s_l, kv_va, kv_va)
+        s_l_p = self._attention_pool(s_l_cross, self.pool_proj_l)
 
-        # 2. s↔s 标量门控信息交换 (用s均值充当"共享上下文")
-        s_mean = (s_l_p + s_v_p + s_a_p) / 3.0
+        # 视觉查询语言
+        s_v_cross, _ = self.cross_attn_v(s_v, s_l, s_l)
+        s_v_p = self._attention_pool(s_v_cross, self.pool_proj_v)
 
-        gate_l_val = torch.sigmoid(self.gate_s_l(torch.cat([s_l_p, s_mean], dim=-1)))
-        s_l_enh = s_l_p + gate_l_val * s_mean
+        # 音频查询语言
+        s_a_cross, _ = self.cross_attn_a(s_a, s_l, s_l)
+        s_a_p = self._attention_pool(s_a_cross, self.pool_proj_a)
 
-        gate_v_val = torch.sigmoid(self.gate_s_v(torch.cat([s_v_p, s_mean], dim=-1)))
-        s_v_enh = s_v_p + gate_v_val * s_mean
+        # 共享: 序列均值查询全模态
+        s_mean_seq = (s_l + s_v + s_a) / 3.0  # [S, B, D]
+        kv_all = torch.cat([s_l, s_v, s_a], dim=0)  # [3S, B, D]
+        s_c_cross, _ = self.cross_attn_c(s_mean_seq, kv_all, kv_all)
+        s_c_p = self._attention_pool(s_c_cross, self.pool_proj_c)
 
-        gate_a_val = torch.sigmoid(self.gate_s_a(torch.cat([s_a_p, s_mean], dim=-1)))
-        s_a_enh = s_a_p + gate_a_val * s_mean
+        # 2. 标量门控信息交换 (用 s_c_p 交叉注意力共享表示)
+        gate_l_val = torch.sigmoid(self.gate_s_l(torch.cat([s_l_p, s_c_p], dim=-1)))
+        s_l_enh = s_l_p + gate_l_val * s_c_p
 
-        # s均值也被门控增强
-        gate_c_val = torch.sigmoid(self.gate_c(torch.cat([s_mean, s_mean], dim=-1)))
-        s_c_enh = s_mean + gate_c_val * s_mean
+        gate_v_val = torch.sigmoid(self.gate_s_v(torch.cat([s_v_p, s_c_p], dim=-1)))
+        s_v_enh = s_v_p + gate_v_val * s_c_p
+
+        gate_a_val = torch.sigmoid(self.gate_s_a(torch.cat([s_a_p, s_c_p], dim=-1)))
+        s_a_enh = s_a_p + gate_a_val * s_c_p
+
+        gate_c_val = torch.sigmoid(self.gate_c(torch.cat([s_c_p, s_c_p], dim=-1)))
+        s_c_enh = s_c_p + gate_c_val * s_c_p
 
         # 3. 融合预测: 4路增强特征拼接 → MLP
         fused = torch.cat([s_l_enh, s_v_enh, s_a_enh, s_c_enh], dim=-1)  # [B, 4D]
@@ -353,7 +406,7 @@ class GatedFusion(nn.Module):
         fused = self.norm(fused)
         output = self.out(fused)                                            # [B, 1]
 
-        # 4. 辅助预测: 4路增强特征合并 → 轻量MLP
+        # 4. 辅助预测
         aux_cat = torch.cat([s_l_enh, s_v_enh, s_a_enh, s_c_enh], dim=-1)
         logits_aux = self.aux_out(F.gelu(self.aux_proj(aux_cat)))
 
@@ -390,3 +443,50 @@ def disen_recon_loss(h_l, h_v, h_a, rel_l, rel_v, rel_a, irr_l, irr_v, irr_a):
     recon_v = F.mse_loss(rel_v + irr_v, h_v)
     recon_a = F.mse_loss(rel_a + irr_a, h_a)
     return (recon_l + recon_v + recon_a) / 3.0
+
+
+# ============================================================
+# 6. Cross-Modal Contrastive Alignment Loss (Run 5 新增)
+# ============================================================
+
+def cross_modal_contrastive_loss(rel_l, rel_v, rel_a, temperature=0.07):
+    """
+    跨模态 InfoNCE 对比对齐损失 (基于知识库 M2CL/DLF 设计)
+
+    核心思想:
+    - 同一样本的 rel_l, rel_v, rel_a 应该语义相近 (都是"语言相关"的情感成分)
+    - 不同样本的 rel 应该相互远离
+    - 以语言(rel_l)为锚点, 拉近视觉和音频的对齐
+
+    数学:
+    L_lv = InfoNCE(rel_l_pool, rel_v_pool), 对角为正样本对
+    L_la = InfoNCE(rel_l_pool, rel_a_pool)
+
+    参考: M2CL (TKDE 2023) 多层次对比, DLF (AAAI 2025) 语言中心对齐
+    """
+    # 序列池化: [S, B, D] → [B, D]
+    l_pool = rel_l.mean(dim=0)
+    v_pool = rel_v.mean(dim=0)
+    a_pool = rel_a.mean(dim=0)
+
+    # L2 归一化 (对比学习标准操作)
+    l_pool = F.normalize(l_pool, dim=-1)
+    v_pool = F.normalize(v_pool, dim=-1)
+    a_pool = F.normalize(a_pool, dim=-1)
+
+    B = l_pool.size(0)
+    targets = torch.arange(B, device=l_pool.device)
+
+    # L ↔ V 双向 InfoNCE
+    sim_lv = torch.matmul(l_pool, v_pool.T) / temperature
+    loss_l2v = F.cross_entropy(sim_lv, targets)
+    loss_v2l = F.cross_entropy(sim_lv.T, targets)
+    loss_lv = (loss_l2v + loss_v2l) / 2.0
+
+    # L ↔ A 双向 InfoNCE
+    sim_la = torch.matmul(l_pool, a_pool.T) / temperature
+    loss_l2a = F.cross_entropy(sim_la, targets)
+    loss_a2l = F.cross_entropy(sim_la.T, targets)
+    loss_la = (loss_l2a + loss_a2l) / 2.0
+
+    return (loss_lv + loss_la) / 2.0

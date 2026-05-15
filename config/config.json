@@ -145,16 +145,20 @@
       "use_finetune": true,
       "attn_mask": true,
       "update_epochs": 1,
-      "idr_num_interaction_layers": 2,
+      "idr_num_interaction_layers": 3,
       "idr_orth_weight": 0.1,
       "idr_orth_warmup": 3,
       "idr_forget_gate_bias": 1.0,
       "idr_mixup_alpha": 0,
       "idr_label_smoothing": 0.05,
       "idr_use_swa": true,
-      "idr_swa_start": 15,
+      "idr_swa_start": 10,
       "idr_recon_weight": 0.3,
-      "idr_modality_dropout": 0.15
+      "idr_modality_dropout": 0.10,
+      "idr_contrast_weight": 0.1,
+      "idr_contrast_temperature": 0.07,
+      "idr_cosine_T0": 10,
+      "idr_cosine_Tmult": 2
     },
     "datasetParams": {
       "mosi": {
