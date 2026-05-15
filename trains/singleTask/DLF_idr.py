@@ -340,20 +340,16 @@ class DLF_IDR():
             # save each epoch model
             torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_idr_' + str(epochs) + '.pth')
 
-            # save best model
+            # save best model (覆盖式, 始终只保留一份)
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
-                # 保存best_epoch权重 (通用路径)
                 best_model_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best.pth'
                 torch.save(model[0].state_dict(), best_model_path)
-                # 保存带epoch编号的best权重 (便于回溯)
-                best_model_epoch_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best_E' + str(epochs) + '.pth'
-                torch.save(model[0].state_dict(), best_model_epoch_path)
                 if use_swa and swa_n > 0:
                     swa_save_path = './pt/DLF_IDR' + str(self.args.dataset_name) + '_swa.pth'
                     torch.save(swa_model.state_dict(), swa_save_path)
-                logger.info(f"   Best model saved: E{epochs}, Val_{self.args.KeyEval}={best_valid:.4f}")
+                logger.info(f"   Best model updated: E{epochs}, Val_{self.args.KeyEval}={best_valid:.4f}")
 
             if return_epoch_results:
                 train_results["Loss"] = train_loss
@@ -367,9 +363,15 @@ class DLF_IDR():
                 logger.info(f"Early Stop: KeyEval={self.args.KeyEval}, "
                            f"best_epoch={best_epoch}, best_val={best_valid:.4f}")
 
-                # ========== BEST-TEST: 加载best_epoch权重测试 ==========
+                # ========== 归档best_epoch权重 (仅训练结束时存一份) ==========
                 best_model_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best.pth'
-                logger.info(f"BEST-TEST: loading best_epoch(E{best_epoch}) weights from {best_model_path}")
+                archive_path = './pt/DLF_IDR_' + str(self.args.dataset_name) + '_best_E' + str(best_epoch) + '.pth'
+                import shutil
+                shutil.copy(best_model_path, archive_path)
+                logger.info(f"   Best model archived: {archive_path}")
+
+                # ========== BEST-TEST: 加载best_epoch权重测试 ==========
+                logger.info(f"BEST-TEST: loading best_epoch(E{best_epoch}) weights")
                 best_state = torch.load(best_model_path, map_location=self.args.device)
                 best_model = copy.deepcopy(model[0])
                 best_model.load_state_dict(best_state)
