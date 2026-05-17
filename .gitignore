@@ -44,3 +44,6 @@ credentials.json
 *.tmp
 *.temp
 *.bak
+
+# IDE 插件工具残留
+.superpowers/

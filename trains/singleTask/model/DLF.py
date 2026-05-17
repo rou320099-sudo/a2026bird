@@ -1,17 +1,8 @@
-"""
-here is the mian backbone for DLF
-CG-MI-Fusion: Causal-Gated-MI Fusion Framework
-- MI解耦增强 (借鉴MIMRL)
-- Token级对齐 (借鉴FMFN)
-- 因果门控融合 (借鉴AtCAF + MSG)
-"""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ...subNets import BertTextEncoder
 from ...subNets.transformers_encoder.transformer import TransformerEncoder
-import os
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 # ========== CG-MI-Fusion 新增模块 ==========
 
@@ -116,79 +107,52 @@ class TokenAlignmentModule(nn.Module):
         return aligned_v, aligned_a
 
 class CausalGatedFusionModule(nn.Module):
-    """因果门控融合模块 - 修复版：可学习质量评估+全模态反事实+精简投影"""
-    def __init__(self, embed_dim, gate_dim=32):
+    """因果门控融合: 直接门控 + 自注意力 + 反事实推理"""
+    def __init__(self, embed_dim):
         super().__init__()
         self.embed_dim = embed_dim
         self.num_modals = 4  # l, v, a, c
 
-        # 可学习的模态质量评估网络（替代方差）
-        self.quality_net = nn.Sequential(
-            nn.Linear(embed_dim, gate_dim),
-            nn.ReLU(),
-            nn.Linear(gate_dim, 1),
-            nn.Sigmoid()  # 输出0-1置信度
-        )
+        # 直接门控: 每个模态特征 → 标量重要性 → softmax
+        self.gate_proj = nn.Linear(embed_dim, 1)
 
-        # 门控网络
-        self.gate_net = nn.Sequential(
-            nn.Linear(self.num_modals, gate_dim),
-            nn.ReLU(),
-            nn.Linear(gate_dim, self.num_modals),
-            nn.Softmax(dim=-1)
-        )
-
-        # 因果注意力（4个模态token的自注意力）
+        # 模态间自注意力
         self.causal_attn = nn.MultiheadAttention(embed_dim, 5, batch_first=True)
 
-        # 精简投影：直接从 embed_dim*4 -> embed_dim*2
+        # 融合投影
         self.fusion_proj = nn.Linear(embed_dim * self.num_modals, embed_dim * 2)
-        # 因果效应投影
         self.causal_proj = nn.Linear(embed_dim, embed_dim * 2)
-        # LayerNorm稳定训练
         self.fusion_ln = nn.LayerNorm(embed_dim * 2)
 
     def forward(self, f_l, f_v, f_a, f_c):
-        """
-        输入: 各模态特征 [batch, embed_dim]
-        输出: fused [batch, embed_dim*2], gates [batch, 4]
-        """
         features = [f_l, f_v, f_a, f_c]
         batch = f_l.size(0)
 
-        # 可学习质量评估（替代方差）
-        quality_scores = []
-        for f in features:
-            q = self.quality_net(f)  # [batch, 1] 置信度分数
-            quality_scores.append(q)
-        quality_scores = torch.cat(quality_scores, dim=-1)  # [batch, 4]
+        # 直接门控: 单层线性投影 + softmax (替代原 quality_net → gate_net 链)
+        scores = torch.cat([self.gate_proj(f) for f in features], dim=-1)  # [batch, 4]
+        gates = F.softmax(scores, dim=-1)
 
         # 门控加权
-        gates = self.gate_net(quality_scores)  # [batch, 4]
-        gated_features = []
-        for i, f in enumerate(features):
-            gated_features.append(gates[:, i].unsqueeze(1) * f)  # [batch, embed_dim]
+        gated_features = [gates[:, i:i+1] * f for i, f in enumerate(features)]
 
-        # 真实场景自注意力
+        # 自注意力融合
         gated_seq = torch.stack(gated_features, dim=1)  # [batch, 4, embed_dim]
         output_real, _ = self.causal_attn(gated_seq, gated_seq, gated_seq)
-        output_real = output_real.mean(dim=1)  # [batch, embed_dim]
+        output_real = output_real.mean(dim=1)
 
-        # 全模态反事实推理：对每个模态分别做do(mask)
-        causal_effects = []
+        # 反事实推理: 将所有模态的反事实序列batch为一次MHA调用
+        # 构建 [batch*4, 4, dim] 的批量输入，替代原来的4次串行调用
+        cf_seqs = []
         for i in range(self.num_modals):
-            cf_features = list(features)  # 复制
-            cf_features[i] = torch.zeros_like(features[i])  # mask第i个模态
-            cf_seq = torch.stack(cf_features, dim=1)
-            output_cf, _ = self.causal_attn(cf_seq, cf_seq, cf_seq)
-            output_cf = output_cf.mean(dim=1)
-            causal_effects.append(output_real - output_cf)  # 第i个模态的因果效应
-        # 平均因果效应
-        causal_effect = torch.stack(causal_effects, dim=0).mean(dim=0)  # [batch, embed_dim]
-        causal_effect = self.causal_proj(causal_effect)  # [batch, embed_dim*2]
+            cf_features = [gates[:, j:j+1] * (features[j] if j != i else torch.zeros_like(features[j])) for j in range(self.num_modals)]
+            cf_seqs.append(torch.stack(cf_features, dim=1))
+        cf_batch = torch.cat(cf_seqs, dim=0)  # [batch*4, 4, dim]
+        outputs_cf, _ = self.causal_attn(cf_batch, cf_batch, cf_batch)  # 单次调用替代4次
+        outputs_cf = outputs_cf.mean(dim=1).view(self.num_modals, batch, self.embed_dim)  # [4, batch, dim]
+        causal_effect = self.causal_proj((output_real.unsqueeze(0) - outputs_cf).mean(dim=0))
 
         # 最终融合
-        fused = self.fusion_proj(torch.cat(gated_features, dim=-1))  # [batch, embed_dim*2]
+        fused = self.fusion_proj(torch.cat(gated_features, dim=-1))
         fused = self.fusion_ln(fused + causal_effect)
 
         return fused, gates
@@ -333,8 +297,7 @@ class DLF(nn.Module):
 
             # 因果门控融合模块
             if self.use_causal_gate_fusion:
-                gate_net_dim = getattr(args, 'gate_net_dim', 32)
-                self.causal_gate_fusion = CausalGatedFusionModule(self.d_l, gate_net_dim)
+                self.causal_gate_fusion = CausalGatedFusionModule(self.d_l)
                 # c_proj维度对齐 (150 -> 50)
                 self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
                 # 替换融合输出层维度
@@ -520,11 +483,7 @@ class DLF(nn.Module):
         last_h_a = self.projector_ln_a(self.projector_a(hs_proj_a_high))
         c_fusion = self.projector_ln_c(self.projector_c(c_fusion))
 
-        # ========== CG-MI-Fusion融合逻辑 (带消融开关) ==========
-        mi_loss = 0
-        gates = None
-        causal_effect = None
-
+        # ========== CG-MI-Fusion融合逻辑 ==========
         if self.use_cg_mi_fusion:
             # MI约束计算
             if self.use_mi_constraint:
@@ -591,8 +550,5 @@ class DLF(nn.Module):
             'logits_a_hetero': logits_a_high,
             'logits_c': logits_c,
             'output_logit': output,
-            # CG-MI-Fusion新增输出
-            'mi_loss': mi_loss,
-            'gates': gates
         }
         return res

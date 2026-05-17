@@ -1,12 +1,13 @@
 import logging
 import math
+import os
 import numpy as np
 import torch
 import torch.nn as nn
 from torch import optim
-from torch.optim.lr_scheduler import ReduceLROnPlateau, CosineAnnealingWarmRestarts, LambdaLR
+from torch.optim.lr_scheduler import LambdaLR
 from tqdm import tqdm
-from ..utils import MetricsTop, dict_to_str
+from utils import MetricsTop, dict_to_str
 from .HingeLoss import HingeLoss
 
 
@@ -97,6 +98,20 @@ class DLF():
                     f"冻结BERT层={bert_frozen_count}, 非BERT参数数={len(non_bert_params)}, BERT参数数={len(bert_params)}")
         return optimizer
 
+    def _swap_ema_weights(self, model, ema_state):
+        """临时替换模型参数为EMA参数，返回原始参数用于恢复"""
+        orig_state = {}
+        for name, param in model.named_parameters():
+            if name in ema_state:
+                orig_state[name] = param.data.clone()
+                param.data.copy_(ema_state[name])
+        return orig_state
+
+    def _restore_weights(self, model, orig_state):
+        for name, param in model.named_parameters():
+            if name in orig_state:
+                param.data.copy_(orig_state[name])
+
     def _build_scheduler(self, optimizer, dataloader, warmup_epochs=3, total_epochs=50):
         """构建Warmup+CosineDecay调度器，替代ReduceLROnPlateau
         
@@ -149,6 +164,10 @@ class DLF():
         best_valid = 1e8 if min_or_max == 'min' else 0
         # 早停最小改善阈值：改善幅度小于此值不算有效，防止微幅波动刷新计数器
         min_delta = getattr(self.args, 'early_stop_min_delta', 1e-4)
+
+        # EMA 权重平滑 (decay=0.999 接近常用值)
+        ema_decay = 0.999
+        ema_state = {name: param.data.clone() for name, param in model[0].named_parameters() if param.requires_grad}
         
         while True:
             epochs += 1
@@ -158,8 +177,6 @@ class DLF():
               
 
             train_loss = 0.0
-            mi_loss_sum = 0.0
-            mi_loss_count = 0
             left_epochs = self.args.update_epochs
             with tqdm(dataloader['train']) as td:
                 for batch_data in td:
@@ -226,24 +243,13 @@ class DLF():
                     ids = torch.cat(ids, dim=0)
                     loss_sim = self.sim_loss(ids, feats)
 
-                    # ========== CG-MI-Fusion: MI损失替代正交损失 ==========
-                    mi_loss = output.get('mi_loss', 0)
-                    mi_loss_weight = getattr(self.args, 'mi_loss_weight', 0.2)
+                    # 正交损失 L_orth: 最小化 s-c 余弦相似度
+                    orth_weight = 0.1
+                    disentangle_loss = loss_ort * orth_weight
 
-                    # 判断是否使用CG-MI-Fusion
-                    use_cg_mi_fusion = getattr(self.args, 'use_cg_mi_fusion', False)
-                    if use_cg_mi_fusion and isinstance(mi_loss, torch.Tensor):
-                        # 使用MI损失替代正交损失
-                        disentangle_loss = mi_loss_weight * mi_loss
-                        mi_loss_sum += mi_loss.item()
-                        mi_loss_count += 1
-                    else:
-                        # 回退到原正交损失
-                        disentangle_loss = loss_ort * 0.1
-                        mi_loss = 0  # 标记未使用MI
-
-                    #overall loss L_DLF (辅助损失0.15→0.2，平衡主任务与正则化)
-                    combined_loss = loss_task + (loss_s_sr + loss_recon + loss_sim * 0.1 + disentangle_loss) * 0.2   
+                    # overall loss L_DLF
+                    # 辅助损失权重: L_recon 权重加倍(重建质量关键), L_s_sr 保持, L_sim+L_orth 保持
+                    combined_loss = loss_task + 0.2 * loss_recon + 0.1 * (loss_s_sr + loss_sim + disentangle_loss)   
                 
                     combined_loss.backward()
 
@@ -260,22 +266,20 @@ class DLF():
                     y_true.append(labels.cpu())
                     if not left_epochs:
                         optimizer.step()
+                        # EMA update
+                        for name, param in model[0].named_parameters():
+                            if param.requires_grad and name in ema_state:
+                                ema_state[name] = ema_decay * ema_state[name] + (1 - ema_decay) * param.data
                         left_epochs = self.args.update_epochs
-                if not left_epochs:
-                    # update
-                    optimizer.step()
-            
+
 
             train_loss = train_loss / len(dataloader['train'])
             pred, true = torch.cat(y_pred), torch.cat(y_true)
             train_results = self.metrics(pred, true)
-            # 计算本epoch平均MI损失（用于监控是否出现负值崩溃）
-            mi_loss_avg = mi_loss_sum / mi_loss_count if mi_loss_count > 0 else 0.0
             logger.info(
                 f">> Epoch: {epochs} "
                 f"TRAIN -({self.args.model_name}) [{epochs - best_epoch}/{epochs}/{self.args.cur_seed}] "
                 f">> total_loss: {round(train_loss, 4)} "
-                f"mi_loss: {round(mi_loss_avg, 4)} "
                 f"{dict_to_str(train_results)}"
             )
             # validation
@@ -284,14 +288,16 @@ class DLF():
             cur_valid = val_results[self.args.KeyEval]
             scheduler.step()  # Warmup+CosineDecay: 基于epoch调整，不需要传val_loss
             # save each epoch model
-            torch.save(model[0].state_dict(), './pt/' + str(self.args.dataset_name) + '_' + str(epochs) + '.pth')
-            # save best model
+            os.makedirs(self.args['model_save_dir'], exist_ok=True)
+            ckpt_path = os.path.join(self.args['model_save_dir'], f"{self.args.dataset_name}_{epochs}.pth")
+            torch.save(model[0].state_dict(), ckpt_path)
+            # save best model (使用EMA权重)
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
-                # save model
-                model_save_path = './pt/DLF' + str(self.args.dataset_name)+'.pth'
-                torch.save(model[0].state_dict(), model_save_path)
+                orig_state = self._swap_ema_weights(model[0], ema_state)
+                torch.save(model[0].state_dict(), self.args['model_save_path'])
+                self._restore_weights(model[0], orig_state)
 
             if return_epoch_results:
                 train_results["Loss"] = train_loss
