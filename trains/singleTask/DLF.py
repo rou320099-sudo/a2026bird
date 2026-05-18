@@ -295,9 +295,8 @@ class DLF():
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
                 best_valid, best_epoch = cur_valid, epochs
-                orig_state = self._swap_ema_weights(model[0], ema_state)
+                # 直接保存正常权重，避免EMA衰减过高导致随机初始化权重污染
                 torch.save(model[0].state_dict(), self.args['model_save_path'])
-                self._restore_weights(model[0], orig_state)
 
             if return_epoch_results:
                 train_results["Loss"] = train_loss
