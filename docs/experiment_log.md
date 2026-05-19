@@ -770,3 +770,30 @@ Select-String ".\log\fast\F5b-dominant-routing-fast\DLF-mosei.log" -Pattern "F5 
 ```
 
 Decision rule: compare against F0 fast `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39` and the best prior fast candidate F3b `43.40 / 43.89 / 81.10 / 81.03 / 61.82 / 67.16`. Continue only if F5b clearly improves at least two of Acc_7, Acc_5, Corr, and MAE while keeping Acc_2/F1 near F0. If it is flat or worse, abandon F5 and switch to a new method family.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F3b-dqf-dropout-fast | 43.40 | 43.89 | 81.10 | 81.03 | 61.82 | 67.16 | 67.19 | Previous best fast candidate |
+| F5b-dominant-routing-fast | 44.37 | 44.90 | 81.23 | 81.19 | 62.46 | 66.45 | 66.45 | Promote to full training |
+
+Conclusion: F5b is the first clearly positive fast-screening result after B1. It improves every tracked metric over F3b, and it also beats F0 on Acc_7, Acc_5, Acc_2, F1, Corr, MAE, and Loss. The switch log confirms the intended route is active: `use_dynamic_dominant_routing_fusion=True`, `use_causal_gate_fusion=False`, `use_dynamic_quality_fusion=False`.
+
+Decision: keep and archive F5b as a promising candidate. Do not tune more F5 variants yet. The next step is a single full MOSEI run to check whether the fast-screening gain survives normal training.
+
+### Formal training command
+
+```powershell
+conda run -n DLF python train_f5b_dominant_routing_full.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\innovation\F5b-dominant-routing-full\normal\mosei.csv"
+Select-String ".\log\innovation\F5b-dominant-routing-full\DLF-mosei.log" -Pattern "F5 dominant routing|BEST-RELOAD|use_dynamic_dominant_routing_fusion"
+```
+
+Full-run decision rule: compare against B1 full `53.60 / 55.18 / 85.88 / 85.76 / 76.23 / 53.67`. If F5b improves at least two of Acc_7, Acc_5, Corr, and MAE while keeping Acc_2/F1 close to B1, promote it to the new main candidate. If the full run is flat despite the fast gain, keep it as a strong ablation and switch method families.
