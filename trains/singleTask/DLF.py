@@ -138,6 +138,24 @@ class DLF():
         logger.info(f"调度器: Warmup+CosineDecay, warmup_epochs={warmup_epochs}")
         return scheduler
 
+    def _loss_weights(self):
+        return {
+            'recon': getattr(self.args, 'loss_recon_weight', 0.2),
+            'specific': getattr(self.args, 'loss_s_sr_weight', 0.1),
+            'sim': getattr(self.args, 'loss_sim_weight', 0.02),
+            'orth': getattr(self.args, 'loss_orth_weight', 0.01),
+        }
+
+    def _log_model_switches(self, model):
+        logger.info(
+            "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
+            "use_token_alignment=%s, use_causal_gate_fusion=%s",
+            getattr(model, 'use_cg_mi_fusion', None),
+            getattr(model, 'use_mi_constraint', None),
+            getattr(model, 'use_token_alignment', None),
+            getattr(model, 'use_causal_gate_fusion', None),
+        )
+
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
@@ -168,12 +186,22 @@ class DLF():
         # EMA 权重平滑 (decay=0.999 接近常用值)
         ema_decay = 0.999
         ema_state = {name: param.data.clone() for name, param in model[0].named_parameters() if param.requires_grad}
+        loss_weights = self._loss_weights()
+        self._log_model_switches(model[0])
+        logger.info(
+            "损失权重: recon=%s, specific=%s, sim=%s, orth=%s",
+            loss_weights['recon'],
+            loss_weights['specific'],
+            loss_weights['sim'],
+            loss_weights['orth'],
+        )
         
         while True:
             epochs += 1
             y_pred, y_true = [], []
             for mod in model:
                 mod.train()
+            self.criterion.train()
               
 
             train_loss = 0.0
@@ -243,13 +271,15 @@ class DLF():
                     ids = torch.cat(ids, dim=0)
                     loss_sim = self.sim_loss(ids, feats)
 
-                    # 正交损失 L_orth: 最小化 s-c 余弦相似度
-                    orth_weight = 0.1
-                    disentangle_loss = loss_ort * orth_weight
-
                     # overall loss L_DLF
-                    # 辅助损失权重: L_recon 权重加倍(重建质量关键), L_s_sr 保持, L_sim+L_orth 保持
-                    combined_loss = loss_task + 0.2 * loss_recon + 0.1 * (loss_s_sr + loss_sim + disentangle_loss)   
+                    # 第一轮回退: loss_sim 保持轻量，避免压制主任务回归。
+                    combined_loss = (
+                        loss_task
+                        + loss_weights['recon'] * loss_recon
+                        + loss_weights['specific'] * loss_s_sr
+                        + loss_weights['sim'] * loss_sim
+                        + loss_weights['orth'] * loss_ort
+                    )
                 
                     combined_loss.backward()
 
@@ -297,6 +327,14 @@ class DLF():
                 best_valid, best_epoch = cur_valid, epochs
                 # 直接保存正常权重，避免EMA衰减过高导致随机初始化权重污染
                 torch.save(model[0].state_dict(), self.args['model_save_path'])
+                logger.info(
+                    "BEST checkpoint updated: epoch=%s, %s=%s, path=%s, test=%s",
+                    best_epoch,
+                    self.args.KeyEval,
+                    round(best_valid, 4),
+                    self.args['model_save_path'],
+                    dict_to_str(test_results),
+                )
 
             if return_epoch_results:
                 train_results["Loss"] = train_loss
@@ -306,11 +344,20 @@ class DLF():
                 epoch_results['test'].append(test_results)
             # early stop
             if epochs - best_epoch >= self.args.early_stop:
+                logger.info(
+                    "Early stop: best_epoch=%s, best_%s=%s, checkpoint=%s",
+                    best_epoch,
+                    self.args.KeyEval,
+                    round(best_valid, 4),
+                    self.args['model_save_path'],
+                )
                 return epoch_results if return_epoch_results else None
 
     def do_test(self, model, dataloader, mode="VAL", return_sample_results=False):
 
         model.eval()
+        criterion_was_training = self.criterion.training
+        self.criterion.eval()
         y_pred, y_true = [], []
 
         eval_loss = 0.0
@@ -352,5 +399,8 @@ class DLF():
                 features[k] = np.concatenate(features[k], axis=0)
             eval_results['Features'] = features
             eval_results['Labels'] = all_labels
+
+        if criterion_was_training:
+            self.criterion.train()
 
         return eval_results

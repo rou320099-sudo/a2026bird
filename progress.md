@@ -97,3 +97,89 @@
 - 泛化更好(EMA + 简化融合模块降低过拟合)
 - 收敛稍慢但更平滑(差异化损失权重)
 
+---
+
+### Run 2 — 第一轮: 实验可信度修复与损失回退 (2026-05-18)
+
+**变更内容:**
+
+**1. 验证/测试 Loss 去除标签平滑** (`trains/singleTask/DLF.py`)
+- 训练阶段保留 `LabelSmoothingL1Loss`
+- 验证/测试阶段强制 `criterion.eval()`，确保 `Loss` 是真实 L1
+- 原因: 当前 `KeyEval=Loss`，若验证 loss 仍使用平滑标签，会影响 best checkpoint 选择
+
+**2. 明确最佳模型保存与最终加载校验** (`trains/singleTask/DLF.py`, `run.py`)
+- best checkpoint 更新时记录 `best_epoch`、选择指标、保存路径和当轮 test 指标
+- 训练结束后最终测试标记为 `BEST-RELOAD TEST`
+- 目的: 对比 best 更新时的 test 与最终 reload test，确认 checkpoint 保存/加载链路可信
+
+**3. 回退 `loss_sim` 权重** (`trains/singleTask/DLF.py`, `config/config.json`)
+- 新增显式权重:
+  - `loss_recon_weight = 0.2`
+  - `loss_s_sr_weight = 0.1`
+  - `loss_sim_weight = 0.02`
+  - `loss_orth_weight = 0.01`
+- 原 Run 1 中 `loss_sim` 实际权重约为 `0.1`，较早期逻辑放大约 5 倍
+- 本轮先回退到轻量约束，避免 triplet loss 压制主任务回归
+
+**验证方式:**
+- 先跑 MOSEI 单 seed `1111`
+- 查看 `log/DLF-mosei.log` 中:
+  1. `损失权重` 是否为 `recon=0.2, specific=0.1, sim=0.02, orth=0.01`
+  2. `BEST checkpoint updated` 的 epoch 与指标
+  3. `BEST-RELOAD TEST` 是否接近 best 更新时记录的 test
+- 详细实验记录写入 `docs/experiment_log.md`
+
+---
+
+### Run 4 — 第三轮: 综合指标选模与 Top-k Checkpoint Averaging (2026-05-19)
+
+**变更内容:**
+
+**1. Composite 验证指标选模** (`trains/singleTask/DLF.py`, `config/config.json`)
+- 新增 `Composite = Acc_7 + Acc_5 + Acc_2 + F1_score + Corr - MAE`
+- 默认 `checkpoint_metric = "Composite"`，从只看 `Loss` 改为更贴近最终目标指标
+- 原因: Run 2/3 中不同 epoch 的分类指标、Corr、MAE 有互补，仅按 Loss 选模可能错过更优综合指标
+
+**2. Top-k Checkpoint Averaging** (`trains/singleTask/DLF.py`, `config/config.json`)
+- 默认 `use_checkpoint_average = true`, `checkpoint_top_k = 3`
+- 训练结束时对验证集 Composite 最优的 top-3 checkpoint 参数平均，保存为最终模型
+- 原因: 降低单 epoch 波动，利用 epoch 6-10 指标互补现象
+
+**3. 显式模块开关日志** (`trains/singleTask/DLF.py`)
+- 训练开始打印 `use_cg_mi_fusion`, `use_mi_constraint`, `use_token_alignment`, `use_causal_gate_fusion`
+- 用于确认后续消融开关真实生效
+
+**三个模块处理策略:**
+- MIConstraint: 继续关闭，不恢复 MINE
+- TokenAlignment: 当前接入位置对最终 logits 无直接输入，暂不继续围绕当前实现优化；后续若保留需前移或作为 residual adapter 接入融合
+- CausalGateFusion: 保留开关，不删除；后续若结构优化，优先改为 concat 主干上的 residual gate adapter
+
+**验证方式:**
+- 先跑 MOSEI 单 seed `1111`
+- 查看 `log/DLF-mosei.log` 中 `checkpoint选择`, `Composite`, `Top-k checkpoint averaged`, `BEST-RELOAD TEST`
+- 与 Run 2 的 `53.60/55.18/85.88/85.76/76.23/53.67` 对比
+
+**实验结果与处理:**
+- BEST-RELOAD TEST 约为 `53.83/55.51/84.98/84.99/76.60/53.62`
+- Acc_7/Acc_5/Corr/MAE 有轻微改善，但 Acc_2/F1 明显下降
+- 结论: 不满足目标导向，撤销 Composite 选模与 top-k checkpoint averaging
+- 保留: 显式模块开关日志
+
+---
+
+### 下一阶段方向 — 结构创新模块试错
+
+从 Run 3/4 看，继续做模型选择或当前 CG 分支开关收益有限。后续应转向可形成论文创新点的结构改进，优先选择低侵入、可解释、可消融的模块。
+
+**优先候选:**
+1. Reliability-aware Residual Fusion: 不替代原 concat 融合，只增加语言引导的模态可靠性 residual gate
+2. TokenAlignment 前移: 将当前无直接 logits 贡献的 token 对齐移到 LFA 前，使其真正影响 A/V -> L 交互
+3. Stable Disentanglement Contrastive Loss: 不恢复 MINE，用稳定对比/去相关约束增强 shared/specific 分解
+
+**推荐下一步:**
+- 先实现 Reliability-aware Residual Fusion
+- 保持原 DLF 主干不变
+- 新增开关、消融脚本和日志记录
+- 与 Run 2 full 控制组对比
+

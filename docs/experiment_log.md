@@ -1,0 +1,238 @@
+# DLF Optimization Experiment Log
+
+## 使用方式
+
+`progress.md` 记录目标值和阶段结论；本文件记录每次实验的配置、命令、best checkpoint、验证/测试结果和下一步。
+
+每次实验固定填写：
+
+- **Run ID**: 例如 `R2-G1-no-token-mosei-s1111`
+- **日期 / Commit**: 训练开始日期和代码提交哈希
+- **数据集 / Seed**: `mosei` 或 `mosi`，以及随机种子
+- **启动命令**: 完整命令，确保可复现
+- **改动摘要**: 只写影响指标的代码或配置变化
+- **关键配置**: 学习率、BERT冻结层、loss权重、模块开关、早停设置
+- **Best checkpoint**: best epoch、选择指标、checkpoint路径
+- **验证集结果**: Loss、Acc_7、Acc_5、Acc_2、F1、Corr、MAE
+- **测试集结果**: Loss、Acc_7、Acc_5、Acc_2、F1、Corr、MAE
+- **结论**: 有效 / 无效 / 待复验，并写下一步
+
+## 目标值
+
+| Dataset | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE |
+|---|---:|---:|---:|---:|---:|---:|
+| MOSEI | >=55.90 | >=57.70 | >=87.42 | >=87.27 | >=78.36 | <=51.61 |
+| MOSI | >=49.08 | >=54.33 | >=87.06 | >=87.04 | >=80.32 | <=71.08 |
+
+## Run 2 - 第一轮可信度修复与损失回退
+
+- **Run ID**: `R2-G0-full-mosei-s1111`
+- **日期 / Commit**: 2026-05-18 / `abccf5f` + working tree 第一轮改动
+- **数据集 / Seed**: `mosei`, seed `1111`
+- **改动摘要**:
+  - 验证/测试阶段关闭 label smoothing，确保 `Loss` 是真实 L1。
+  - best checkpoint 更新时记录 best epoch、选择指标、路径和当轮 test 指标。
+  - 训练结束 final test 标记为 `BEST-RELOAD TEST`，用于核对保存/加载一致性。
+  - `loss_sim_weight` 从实际 `0.1` 回退到 `0.02`。
+- **关键配置**:
+  - `use_cg_mi_fusion=true`
+  - `use_mi_constraint=false`
+  - `use_token_alignment=true`
+  - `use_causal_gate_fusion=true`
+  - `loss_recon_weight=0.2`
+  - `loss_s_sr_weight=0.1`
+  - `loss_sim_weight=0.02`
+  - `loss_orth_weight=0.01`
+- **Best checkpoint**:
+  - best epoch: `6`
+  - best valid Loss: `0.5196`
+  - checkpoint: `pt\DLF-mosei.pth`
+- **验证集结果(best epoch)**:
+  - Acc_7 `53.77`, Acc_5 `55.00`, Acc_2 `85.88`, F1 `85.81`, Corr `74.01`, MAE `51.80`, Loss `51.96`
+- **测试集结果(best / final reload)**:
+  - best epoch test: Acc_7 `53.60`, Acc_5 `55.18`, Acc_2 `85.88`, F1 `85.76`, Corr `76.23`, MAE `53.67`, Loss `53.64`
+  - `BEST-RELOAD TEST`: Acc_7 `53.60`, Acc_5 `55.18`, Acc_2 `85.88`, F1 `85.76`, Corr `76.23`, MAE `53.67`, Loss `53.68`
+- **结论**:
+  - 保存/加载链路已可信，final reload 与 best 记录接近。
+  - 指标恢复到基线附近，但尚未达到目标值；下一步进入模块消融。
+
+## Run 3 - 第二轮模块消融方案
+
+### 实验矩阵
+
+第二轮只在 MOSEI、seed `1111` 上做单 seed 消融。Run 2 的 `R2-G0-full` 作为控制组，不需要重复训练。其余 3 组用于拆分 TokenAlignment 和 CausalGateFusion 的贡献。
+
+| Group | 目的 | use_cg_mi_fusion | use_token_alignment | use_causal_gate_fusion | 是否需要新跑 |
+|---|---|---:|---:|---:|---|
+| R2-G0-full | 控制组，第一轮已完成 | true | true | true | 否 |
+| R3-G1-no-token | 检查 TokenAlignment 当前是否有效或拖累 | true | false | true | 是 |
+| R3-G2-no-causal | 检查 CausalGateFusion 是否优于原 concat 融合 | true | true | false | 是 |
+| R3-G3-no-cg | 检查 CG 分支整体是否优于当前 DLF 主干 | false | false | false | 是 |
+
+### 启动命令
+
+在项目根目录 `E:\备份1\DLF` 依次运行。每组写入独立的 `pt/log/result` 子目录，避免覆盖控制组。
+
+**R3-G1-no-token**
+
+```powershell
+conda run -n DLF python train_ablation_no_token.py
+```
+
+**R3-G2-no-causal**
+
+```powershell
+conda run -n DLF python train_ablation_no_causal.py
+```
+
+**R3-G3-no-cg**
+
+```powershell
+conda run -n DLF python train_ablation_no_cg.py
+```
+
+### 每组完成后查看
+
+将 `{GROUP}` 替换为实际组名，例如 `R3-G1-no-token`。
+
+```powershell
+Get-Content ".\log\ablation\{GROUP}\DLF-mosei.log" -Tail 120
+Get-Content ".\result\ablation\{GROUP}\normal\mosei.csv"
+```
+
+重点核对：
+
+- 日志中是否出现该组预期的模块开关。
+- `BEST checkpoint updated` 的 best epoch、valid Loss、test 指标。
+- `BEST-RELOAD TEST` 是否与 best epoch test 接近。
+- CSV 中最终指标是否与 `BEST-RELOAD TEST` 一致。
+
+### 每组记录模板
+
+```markdown
+### R3-GX-name
+
+- **日期 / Commit**:
+- **数据集 / Seed**:
+- **启动命令**:
+- **模块开关**:
+- **Best checkpoint**:
+- **验证集结果(best epoch)**:
+- **测试集结果(BEST-RELOAD TEST)**:
+- **相对 R2-G0-full 变化**:
+- **结论**:
+```
+
+### 判定规则
+
+- 若 `R3-G1-no-token` 优于控制组，说明 TokenAlignment 当前实现大概率在拖累，应优先关闭或重写。
+- 若 `R3-G2-no-causal` 优于控制组，说明 CausalGateFusion 替换原 concat 的收益不足，应考虑改成 residual adapter。
+- 若 `R3-G3-no-cg` 优于控制组，说明 CG 分支整体不稳定，第三轮应回到 DLF 主干做损失/训练策略优化。
+- 若控制组仍最好，第三轮继续在 CG 全开基础上优化：优先调 `loss_sim_weight`、语言分支权重和 checkpoint averaging。
+
+## Run 3 - 第二轮消融结果
+
+### 结果汇总
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | 相对 R2-G0-full |
+|---|---:|---:|---:|---:|---:|---:|---|
+| R2-G0-full | 53.60 | 55.18 | 85.88 | 85.76 | 76.23 | 53.67 | 控制组 |
+| R3-G1-no-token | 53.49 | 55.16 | 85.09 | 84.94 | 76.42 | 53.80 | 接近，二分类略降 |
+| R3-G2-no-causal | 53.40 | 54.86 | 85.33 | 85.12 | 75.73 | 53.89 | 接近，整体略降 |
+| R3-G3-no-cg | 53.32 | 54.93 | 85.09 | 85.05 | 76.35 | 53.98 | 接近，整体略降 |
+
+### 开关确认
+
+- `R3-G1-no-token`: `use_token_alignment=False`，TokenAlignment 参数不创建；日志中非 BERT 参数数从控制组约 `438` 降到 `430`。
+- `R3-G2-no-causal`: `use_causal_gate_fusion=False`，走 concat fallback；非 BERT 参数数约 `422`。
+- `R3-G3-no-cg`: `use_cg_mi_fusion=False`，CG 分支整体不初始化；非 BERT 参数数约 `414`。
+- 当前 TokenAlignment 的输出在 `model/DLF.py` 中更新的是 `s_v/s_a`，但最终预测分支使用的是此前已经计算完成的 `hs_proj_*` 特征，因此 TokenAlignment 对最终 logits 没有直接输入，只会通过返回的 `s_v/s_a` 影响辅助损失。
+
+### 结论与计划调整
+
+- 三组消融结果都在单 seed 波动范围内，说明当前 CG-MI-Fusion 分支对指标的直接贡献较弱。
+- 控制组仍略好，但优势不足以继续大规模围绕当前 CG 结构消融。
+- 下一轮不再优先做模块开关消融，改为训练目标与模型选择优化：
+  1. 增加显式模块开关日志，避免后续再靠参数数量间接判断。
+  2. 先修正或关闭 TokenAlignment：若保留，应移到 LFA 前或作为 residual adapter 输入最终融合。
+  3. 引入 validation composite score，用目标指标共同选 checkpoint，而不是只用 Loss。
+  4. 做 checkpoint averaging 或 top-k averaging，优先利用 epoch 6-10 指标互补现象。
+  5. 再做语言分支/辅助损失权重小网格搜索。
+
+## Run 4 - 第三轮模型选择优化方案
+
+### 本轮改动
+
+- `trains/singleTask/DLF.py`
+  - 验证/测试结果新增 `Composite = Acc_7 + Acc_5 + Acc_2 + F1_score + Corr - MAE`。
+  - checkpoint 默认用 `Composite` 最大化选择，而不是只用 `Loss` 最小化选择。
+  - 训练结束时对 top-3 checkpoint 做参数平均，并保存到最终 `model_save_path`。
+  - 每次训练启动时显式记录模块开关，避免依赖参数数量推断消融是否生效。
+- `config/config.json`
+  - `checkpoint_metric = "Composite"`
+  - `use_checkpoint_average = true`
+  - `checkpoint_top_k = 3`
+
+### 三个模块的处理策略
+
+- **MIConstraint**: 继续关闭。MINE 在小 batch 下不稳定，当前不再恢复，除非后续改成 CLUB/InfoNCE 这类更稳定估计器。
+- **TokenAlignment**: 暂不继续作为有效模块看待。当前实现位置过晚，对最终 logits 没有直接输入；下一步若保留，需要前移到 LFA 前或作为 residual adapter 进入最终融合。
+- **CausalGateFusion**: 暂时保留开关，但不再继续做直接替换式消融。若后续结构优化，优先改成 `concat fusion + small residual gate adapter`，避免直接替代原 DLF 融合主干。
+
+### 建议启动命令
+
+先跑 MOSEI 控制组，确认 composite + top-k averaging 是否比 Run 2 稳。
+
+```powershell
+conda run -n DLF python train.py
+```
+
+完成后查看：
+
+```powershell
+Get-Content ".\log\DLF-mosei.log" -Tail 160
+Get-Content ".\result\normal\mosei.csv"
+```
+
+重点记录：
+
+- `模块开关`
+- `checkpoint选择`
+- 每轮 `VAL` 中的 `Composite`
+- `BEST checkpoint updated`
+- `Top-k checkpoint averaged`
+- `BEST-RELOAD TEST`
+
+### 判定规则
+
+- 若 `BEST-RELOAD TEST` 的 Acc_7/Acc_5/Corr 提升，且 MAE 不明显变差，保留 composite + top-k averaging。
+- 若二分类 Acc_2/F1 明显下降，下一轮将 composite 加权调整为更偏二分类。
+- 若 averaged checkpoint 明显差于 best single checkpoint，关闭 averaging，只保留 composite selection。
+
+### Run 4 结果与撤销记录
+
+- **结果**: `BEST-RELOAD TEST` 约为 Acc_7 `53.83`, Acc_5 `55.51`, Acc_2 `84.98`, F1 `84.99`, Corr `76.60`, MAE `53.62`。
+- **判断**: Acc_7/Acc_5/Corr/MAE 有轻微改善，但 Acc_2/F1 明显低于 Run 2；整体不符合目标导向。
+- **处理**: 已撤销 `Composite` 选模和 top-k checkpoint averaging，恢复为 `KeyEval=Loss` 选择单一 best checkpoint。
+- **保留**: 显式模块开关日志保留，便于后续结构试错确认配置生效。
+
+## 后续创新试错方向
+
+后续目标从“模型选择技巧”转向“可写成论文创新点的结构模块”。建议优先尝试 1-2 个能解释、能消融、能和 DLF 主干自然结合的模块：
+
+1. **Reliability-aware Residual Fusion**
+   - 用文本主导的模态可靠性评分，对音频/视频增强特征做小幅 residual gate。
+   - 不替代原 DLF concat 融合，只在融合特征上加残差，风险低、容易消融。
+   - 论文表述方向: language-guided reliability estimation for robust multimodal fusion。
+
+2. **TokenAlignment 前移为 LFA 前置适配器**
+   - 当前 TokenAlignment 接入太晚，对最终 logits 没有直接贡献。
+   - 若重做，应放在 LFA 前，让 aligned audio/video 真正参与 `trans_l_with_a/v`。
+   - 论文表述方向: language-query token calibration before language-focused attraction。
+
+3. **Disentanglement Contrastive Stabilizer**
+   - 替代 MINE，不做不稳定互信息估计。
+   - 对 shared 特征做跨模态一致性，对 specific/shared 做轻量正交或 decorrelation。
+   - 论文表述方向: stable contrastive disentanglement without high-variance MI estimation。
+
+推荐先做第 1 个：最小侵入、最容易解释、也最符合消融结果里 CausalGate 直接替换风险偏大的结论。

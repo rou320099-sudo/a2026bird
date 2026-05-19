@@ -167,9 +167,10 @@ def _run(args, num_workers=4, is_tune=False, from_sena=False):
     #train
     else:
         epoch_results = trainer.do_train(model, dataloader, return_epoch_results=from_sena)
+        logger.info("Reloading best checkpoint for final evaluation: %s", args['model_save_path'])
         model[0].load_state_dict(torch.load(args['model_save_path']), strict=False)
 
-        results = trainer.do_test(model[0], dataloader['test'], mode="TEST")
+        results = trainer.do_test(model[0], dataloader['test'], mode="BEST-RELOAD TEST")
 
         del model
         torch.cuda.empty_cache()
