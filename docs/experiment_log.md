@@ -236,3 +236,82 @@ Get-Content ".\result\normal\mosei.csv"
    - 论文表述方向: stable contrastive disentanglement without high-variance MI estimation。
 
 推荐先做第 1 个：最小侵入、最容易解释、也最符合消融结果里 CausalGate 直接替换风险偏大的结论。
+
+## Run 5 - Reliability Residual Fusion + LFA Pre-token Alignment
+
+### 保存点
+
+- **基线分支**: `codex-r5-reliability-token-prealign`
+- **基线 commit**: `71b687a`
+- **基线 tag**: `exp-r4-reverted-baseline`
+- 该保存点包含 Run 2/3 代码、结果记录、Run 4 撤销记录，以及 R5 修改前的可回溯状态。
+
+### 新增模块
+
+**1. Reliability-aware Residual Fusion**
+
+- 文件: `trains/singleTask/model/DLF.py`
+- 开关: `use_reliability_residual_fusion`
+- 参数:
+  - `reliability_hidden_dim`
+  - `reliability_residual_alpha`
+- 设计: 保留原始 `last_h_l + last_h_v + last_h_a + c_fusion` concat 主干，仅对 V/A/C 加语言引导的 reliability residual。
+- 动机: 避免 CausalGateFusion 直接替换 concat 主干导致训练不稳，同时提供可解释的模态可靠性建模。
+
+**2. LFA Pre-token Alignment**
+
+- 文件: `trains/singleTask/model/DLF.py`
+- 开关: `use_lfa_token_prealign`
+- 参数:
+  - `token_align_alpha`
+  - `token_align_heads`
+- 设计: 将原先无直接 logits 贡献的 TokenAlignment 前移到 LFA 之前，使 aligned A/V 参与 `A/V -> L` cross attention。
+- 动机: 修复 Run 3 发现的 TokenAlignment 接入过晚问题。
+
+### 实验脚本
+
+**R5-full: 两个模块一起开**
+
+```powershell
+conda run -n DLF python train_r5_reliability_prealign.py
+```
+
+**R5-reliability-only: 只开 reliability residual**
+
+```powershell
+conda run -n DLF python train_r5_reliability_only.py
+```
+
+**R5-prealign-only: 只开 LFA pre-token alignment**
+
+```powershell
+conda run -n DLF python train_r5_prealign_only.py
+```
+
+### 查看结果
+
+将 `{GROUP}` 替换为：
+
+- `R5-full-reliability-prealign`
+- `R5-reliability-only`
+- `R5-prealign-only`
+
+```powershell
+Get-Content ".\log\r5\{GROUP}\DLF-mosei.log" -Tail 160
+Get-Content ".\result\r5\{GROUP}\normal\mosei.csv"
+```
+
+### 推荐运行顺序
+
+1. 先跑 `train_r5_reliability_only.py`
+2. 再跑 `train_r5_prealign_only.py`
+3. 最后跑 `train_r5_reliability_prealign.py`
+
+这样可以判断两个模块分别是否有效，再看组合是否互补。
+
+### 判定规则
+
+- 如果 `R5-reliability-only` 提升 Acc_2/F1 或 MAE，保留 reliability residual 作为主创新模块。
+- 如果 `R5-prealign-only` 提升 Acc_7/Acc_5/Corr，说明 TokenAlignment 前移有效。
+- 如果 full 不如单模块，后续只保留表现更好的单模块。
+- 如果三组都没有提升，下一轮转向 stable disentanglement contrastive loss。

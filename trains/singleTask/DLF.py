@@ -149,11 +149,14 @@ class DLF():
     def _log_model_switches(self, model):
         logger.info(
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
-            "use_token_alignment=%s, use_causal_gate_fusion=%s",
+            "use_token_alignment=%s, use_lfa_token_prealign=%s, "
+            "use_causal_gate_fusion=%s, use_reliability_residual_fusion=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
+            getattr(model, 'use_lfa_token_prealign', None),
             getattr(model, 'use_causal_gate_fusion', None),
+            getattr(model, 'use_reliability_residual_fusion', None),
         )
 
     def do_train(self, model, dataloader, return_epoch_results=False):

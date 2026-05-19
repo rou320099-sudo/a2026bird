@@ -183,3 +183,39 @@
 - 新增开关、消融脚本和日志记录
 - 与 Run 2 full 控制组对比
 
+---
+
+### Run 5 — Reliability Residual Fusion + LFA Pre-token Alignment (2026-05-19)
+
+**保存点:**
+- 分支: `codex-r5-reliability-token-prealign`
+- commit: `71b687a`
+- tag: `exp-r4-reverted-baseline`
+
+**新增模块:**
+
+**1. Reliability-aware Residual Fusion** (`trains/singleTask/model/DLF.py`)
+- 开关: `use_reliability_residual_fusion`
+- 参数: `reliability_hidden_dim`, `reliability_residual_alpha`
+- 设计: 保留原 concat 融合主干，只加语言引导的 V/A/C reliability residual
+- 目的: 形成“语言引导模态可靠性融合”的创新点，同时降低直接替换融合主干的风险
+
+**2. LFA Pre-token Alignment** (`trains/singleTask/model/DLF.py`)
+- 开关: `use_lfa_token_prealign`
+- 参数: `token_align_alpha`, `token_align_heads`
+- 设计: 将 TokenAlignment 前移到 LFA 前，使 aligned A/V 真正参与 `A/V -> L` cross attention
+- 目的: 修复 Run 3 中 TokenAlignment 接入过晚、对 logits 无直接贡献的问题
+
+**训练脚本:**
+- `train_r5_reliability_only.py`
+- `train_r5_prealign_only.py`
+- `train_r5_reliability_prealign.py`
+
+**推荐顺序:**
+1. 先跑 reliability-only
+2. 再跑 prealign-only
+3. 最后跑 full 组合
+
+**对比基线:**
+- Run 2 full: `53.60/55.18/85.88/85.76/76.23/53.67`
+
