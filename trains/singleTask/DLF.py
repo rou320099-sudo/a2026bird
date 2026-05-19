@@ -297,10 +297,11 @@ class DLF():
         )
         logger.info(
             "Dynamic quality fusion: enabled=%s, dropout=%s, dropout_prob=%s, "
-            "quality_loss=%s, quality_loss_weight=%s",
+            "residual_alpha=%s, quality_loss=%s, quality_loss_weight=%s",
             getattr(self.args, 'use_dynamic_quality_fusion', False),
             getattr(self.args, 'dqf_modality_dropout', False),
             getattr(self.args, 'dqf_modality_dropout_prob', 0.0),
+            getattr(self.args, 'dqf_residual_alpha', 1.0),
             getattr(self.args, 'use_quality_uncertainty_loss', False),
             loss_weights['dqf'],
         )

@@ -270,6 +270,7 @@ class DLF(nn.Module):
         self.mi_loss_weight = getattr(args, 'mi_loss_weight', 0.05)
         self.use_dynamic_quality_fusion = getattr(args, 'use_dynamic_quality_fusion', False)
         self.dqf_use_logit_disagreement = getattr(args, 'dqf_use_logit_disagreement', True)
+        self.dqf_residual_alpha = getattr(args, 'dqf_residual_alpha', 1.0)
 
         # 1. Temporal convolutional layers for initial feature
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
@@ -606,6 +607,7 @@ class DLF(nn.Module):
             last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)   
 
         if self.use_dynamic_quality_fusion:
+            base_last_hs = last_hs
             c_proj_aligned = self.projector_c_aligned(c_proj)
             quality_logits = (
                 logits_l_high,
@@ -613,13 +615,15 @@ class DLF(nn.Module):
                 logits_a_high,
                 logits_c,
             ) if self.dqf_use_logit_disagreement else None
-            last_hs, quality_weights, quality_scores = self.dynamic_quality_fusion(
+            dqf_hs, quality_weights, quality_scores = self.dynamic_quality_fusion(
                 hs_proj_l_high,
                 hs_proj_v_high,
                 hs_proj_a_high,
                 c_proj_aligned,
                 quality_logits,
             )
+            residual_alpha = max(0.0, min(1.0, self.dqf_residual_alpha))
+            last_hs = residual_alpha * dqf_hs + (1.0 - residual_alpha) * base_last_hs
 
         #prediction
         last_hs_proj = self.proj2(

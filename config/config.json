@@ -70,6 +70,7 @@
       "dqf_disagreement_scale": 0.5,
       "dqf_text_prior": 0.1,
       "dqf_use_logit_disagreement": true,
+      "dqf_residual_alpha": 1.0,
       "dqf_modality_dropout": false,
       "dqf_modality_dropout_prob": 0.0,
       "use_quality_uncertainty_loss": false,

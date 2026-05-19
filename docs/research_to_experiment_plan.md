@@ -37,6 +37,8 @@ Fast experiments:
 conda run -n DLF python train_f3_dqf_fast.py
 conda run -n DLF python train_f3_dqf_dropout_fast.py
 conda run -n DLF python train_f3_dqf_uncertainty_fast.py
+conda run -n DLF python train_f3_dqf_residual_fast.py
+conda run -n DLF python train_f3_dqf_residual_a05_fast.py
 ```
 
 Read results:
@@ -45,6 +47,8 @@ Read results:
 Get-Content ".\result\fast\F3a-dqf-fast\normal\mosei.csv"
 Get-Content ".\result\fast\F3b-dqf-dropout-fast\normal\mosei.csv"
 Get-Content ".\result\fast\F3c-dqf-uncertainty-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F3d-dqf-residual-a03-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F3d-dqf-residual-a05-fast\normal\mosei.csv"
 ```
 
 Confirm switches:
@@ -60,6 +64,7 @@ Promotion rule:
 - Promote to full training only if Acc_2/F1 do not drop and at least two of Acc_7, Acc_5, Corr, and MAE improve over F0.
 - If only MAE/Corr improve but Acc_2/F1 drop, keep as analysis material but do not run full.
 - If F3a/F3b/F3c are all flat, move to F4 instead of tuning small weights.
+- If F3 improves Acc_7/Acc_5/MAE but hurts Corr, try F3d residual blend once with `alpha=0.3/0.5`. If Corr still fails to recover, move to F4.
 
 ## F4: Modality-Pair Aware Disentanglement
 

@@ -583,3 +583,40 @@ Decision rule: compare against fast baseline `F0-r4-fast-baseline`: `42.82 / 43.
 Conclusion: F3 is effective enough to keep. All three variants improve Acc_7/Acc_5 and MAE/Loss over F0, and F3b also improves Acc_2/F1. However, all three reduce Corr, so this should not be treated as a final full-training candidate without one more stabilizing step. Do not roll back F3 code. Keep F3b as the primary branch because it has the best balance between classification stability and regression error.
 
 Next step: run a focused F3d variant that keeps F3b's modality dropout but weakens the replacement behavior by adding a residual blend with the original B1/CG fusion output. The goal is to preserve F3's Acc_7/Acc_5/MAE gains while recovering Corr. If F3d still keeps Corr below F0, move to F4 modality-pair aware disentanglement rather than tuning F3 weights repeatedly.
+
+## F3d - Residual Dynamic Quality Fusion
+
+### Idea
+
+F3d keeps F3b's useful dynamic quality signal, but blends it with the original B1/CG fusion output instead of fully replacing the fusion representation.
+
+Formula:
+
+```text
+final_fusion = alpha * dynamic_quality_fusion + (1 - alpha) * original_causal_gate_fusion
+```
+
+The purpose is to recover Corr while keeping the Acc_7/Acc_5 and MAE gains seen in F3a/F3b/F3c.
+
+### Fast screening commands
+
+```powershell
+conda run -n DLF python train_f3_dqf_residual_fast.py
+conda run -n DLF python train_f3_dqf_residual_a05_fast.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\result\fast\F3d-dqf-residual-a03-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F3d-dqf-residual-a05-fast\normal\mosei.csv"
+```
+
+Confirm switches:
+
+```powershell
+Select-String ".\log\fast\F3d-dqf-residual-a03-fast\DLF-mosei.log" -Pattern "Dynamic quality fusion|residual_alpha|use_causal_gate_fusion|BEST-RELOAD"
+Select-String ".\log\fast\F3d-dqf-residual-a05-fast\DLF-mosei.log" -Pattern "Dynamic quality fusion|residual_alpha|use_causal_gate_fusion|BEST-RELOAD"
+```
+
+Decision rule: prefer the alpha that recovers Corr closest to F0 while preserving at least part of F3's Acc_7/Acc_5/MAE gain. If both fail to recover Corr, stop F3 tuning and move to F4.
