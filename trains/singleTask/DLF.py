@@ -146,6 +146,7 @@ class DLF():
             'sim': getattr(self.args, 'loss_sim_weight', 0.02),
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
             'sdc': getattr(self.args, 'loss_sdc_weight', 0.02),
+            'sia': getattr(self.args, 'loss_sia_weight', 0.05),
         }
 
     def _log_model_switches(self, model):
@@ -198,6 +199,23 @@ class DLF():
         ) / 3.0
         return shared_weight * shared_loss + specific_weight * specific_loss
 
+    def _sentiment_intensity_loss(self, pred, target):
+        label_scale = getattr(self.args, 'sia_label_scale', 3.0)
+        intensity_alpha = getattr(self.args, 'sia_intensity_alpha', 0.5)
+        polarity_weight = getattr(self.args, 'sia_polarity_weight', 0.5)
+        polarity_margin = getattr(self.args, 'sia_polarity_margin', 0.1)
+        polarity_threshold = getattr(self.args, 'sia_polarity_threshold', 0.1)
+
+        intensity = torch.clamp(target.abs() / label_scale, min=0.0, max=1.0)
+        weighted_mae = ((1.0 + intensity_alpha * intensity) * torch.abs(pred - target)).mean()
+
+        polarity_mask = (target.abs() > polarity_threshold).float()
+        polarity_sign = torch.sign(target)
+        polarity_penalty = F.relu(polarity_margin - pred * polarity_sign) * polarity_mask
+        polarity_loss = polarity_penalty.sum() / polarity_mask.sum().clamp_min(1.0)
+
+        return weighted_mae + polarity_weight * polarity_loss
+
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
@@ -244,6 +262,14 @@ class DLF():
             getattr(self.args, 'sdc_shared_weight', 1.0),
             getattr(self.args, 'sdc_specific_weight', 0.5),
             getattr(self.args, 'sdc_temperature', 0.2),
+        )
+        logger.info(
+            "Sentiment intensity: enabled=%s, weight=%s, alpha=%s, polarity_weight=%s, margin=%s",
+            getattr(self.args, 'use_sentiment_intensity_loss', False),
+            loss_weights['sia'],
+            getattr(self.args, 'sia_intensity_alpha', 0.5),
+            getattr(self.args, 'sia_polarity_weight', 0.5),
+            getattr(self.args, 'sia_polarity_margin', 0.1),
         )
         
         while True:
@@ -328,6 +354,11 @@ class DLF():
                         if getattr(self.args, 'use_stable_disentangle_loss', False)
                         else output['output_logit'].new_tensor(0.0)
                     )
+                    loss_sia = (
+                        self._sentiment_intensity_loss(output['output_logit'], labels)
+                        if getattr(self.args, 'use_sentiment_intensity_loss', False)
+                        else output['output_logit'].new_tensor(0.0)
+                    )
                     combined_loss = (
                         loss_task
                         + loss_weights['recon'] * loss_recon
@@ -335,6 +366,7 @@ class DLF():
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
                         + loss_weights['sdc'] * loss_sdc
+                        + loss_weights['sia'] * loss_sia
                     )
                 
                     combined_loss.backward()

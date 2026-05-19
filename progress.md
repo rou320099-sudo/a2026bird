@@ -255,3 +255,13 @@
 - 快筛结果: `42.69/43.16/80.90/80.58/62.30/67.37`，相对 F0 基线无明显增长点。
 - 处理建议: 不进入完整训练；保留提交与标签作失败记录，后续新模块从 B1 基线继续。
 
+### F2 情感强度感知校准损失 (2026-05-19)
+
+- 名称: `F2-sia`
+- 模块: training-only sentiment intensity-aware calibration loss
+- 开关: `use_sentiment_intensity_loss=True`
+- 核心: 对高强度情感标签加权回归误差，并对非中性样本加入轻量极性 margin。
+- 快速筛选脚本: `train_f2_sia_fast.py`
+- 完整训练脚本: `train_f2_sia_full.py`
+- 策略: 先运行快速筛选；若无明显增长点，则不进入完整训练，下一步转向更大模块或框架改进。
+

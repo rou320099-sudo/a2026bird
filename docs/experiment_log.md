@@ -467,3 +467,54 @@ Get-Content ".\result\innovation\F1-sdc-full\normal\mosei.csv"
 | F1-sdc-fast | 42.69 | 43.16 | 80.90 | 80.58 | 62.30 | 67.37 | 67.40 | Reject full run |
 
 Conclusion: F1 does not show a meaningful fast-screening gain. Acc_2 is unchanged, F1/MAE improve only by noise-level margins, and Acc_7/Acc_5/Corr are slightly worse. Do not run `train_f1_sdc_full.py` as the next expensive full experiment.
+
+## F2 - Sentiment Intensity-Aware Calibration Loss
+
+### Idea
+
+F2 adds a training-only output calibration loss on top of B1. It is more direct than F1 because it acts on the final regression logit.
+
+- Intensity weighting: samples with larger absolute sentiment labels receive slightly larger regression penalty.
+- Polarity margin: non-neutral positive/negative labels receive a light sign-consistency margin.
+- Inference architecture is unchanged.
+
+### Switches
+
+- `use_sentiment_intensity_loss = True`
+- `loss_sia_weight = 0.05`
+- `sia_intensity_alpha = 0.5`
+- `sia_polarity_weight = 0.5`
+- `sia_polarity_margin = 0.1`
+- `sia_polarity_threshold = 0.1`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f2_sia_fast.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\log\fast\F2-sia-fast\DLF-mosei.log" -Tail 160
+Get-Content ".\result\fast\F2-sia-fast\normal\mosei.csv"
+```
+
+Compare against fast baseline `F0-r4-fast-baseline`: `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39`.
+
+### Full training command
+
+Run only if fast screening is promising.
+
+```powershell
+conda run -n DLF python train_f2_sia_full.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\log\innovation\F2-sia-full\DLF-mosei.log" -Tail 160
+Get-Content ".\result\innovation\F2-sia-full\normal\mosei.csv"
+```
+
+Decision rule: promote to full training only if F2 keeps Acc_2/F1 at least stable and improves at least two of Acc_7, Acc_5, Corr, and MAE over the fast baseline.
