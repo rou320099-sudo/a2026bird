@@ -148,18 +148,20 @@ class DLF():
             'sdc': getattr(self.args, 'loss_sdc_weight', 0.02),
             'sia': getattr(self.args, 'loss_sia_weight', 0.05),
             'dqf': getattr(self.args, 'loss_quality_uncertainty_weight', 0.02),
+            'ta_homo': getattr(self.args, 'loss_ta_homogeneity_weight', 0.03),
         }
 
     def _log_model_switches(self, model):
         logger.info(
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
             "use_token_alignment=%s, use_causal_gate_fusion=%s, "
-            "use_dynamic_quality_fusion=%s",
+            "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
             getattr(model, 'use_causal_gate_fusion', None),
             getattr(model, 'use_dynamic_quality_fusion', None),
+            getattr(model, 'use_text_vision_complement_gate', None),
         )
 
     def _pool_sequence(self, feature):
@@ -240,6 +242,21 @@ class DLF():
         quality_weights = output['quality_weights'].clamp_min(1e-8)
         return F.kl_div(torch.log(quality_weights), target_weights, reduction='batchmean')
 
+    def _text_audio_homogeneity_loss(self, output):
+        temperature = getattr(self.args, 'ta_homogeneity_temperature', 0.2)
+        cosine_loss = 1.0 - F.cosine_similarity(
+            output['c_l_sim'],
+            output['c_a_sim'],
+            dim=-1,
+        ).mean()
+        contrastive_loss = self._pair_infonce_loss(
+            output['c_l_sim'],
+            output['c_a_sim'],
+            temperature,
+        )
+        contrastive_weight = getattr(self.args, 'ta_homogeneity_contrastive_weight', 0.5)
+        return cosine_loss + contrastive_weight * contrastive_loss
+
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
@@ -304,6 +321,13 @@ class DLF():
             getattr(self.args, 'dqf_residual_alpha', 1.0),
             getattr(self.args, 'use_quality_uncertainty_loss', False),
             loss_weights['dqf'],
+        )
+        logger.info(
+            "F4 pair-aware: ta_homogeneity=%s, ta_weight=%s, tv_complement=%s, tv_alpha=%s",
+            getattr(self.args, 'use_text_audio_homogeneity_loss', False),
+            loss_weights['ta_homo'],
+            getattr(self.args, 'use_text_vision_complement_gate', False),
+            getattr(self.args, 'tv_complement_alpha', 0.2),
         )
         
         while True:
@@ -398,6 +422,11 @@ class DLF():
                         if getattr(self.args, 'use_quality_uncertainty_loss', False)
                         else output['output_logit'].new_tensor(0.0)
                     )
+                    loss_ta_homo = (
+                        self._text_audio_homogeneity_loss(output)
+                        if getattr(self.args, 'use_text_audio_homogeneity_loss', False)
+                        else output['output_logit'].new_tensor(0.0)
+                    )
                     combined_loss = (
                         loss_task
                         + loss_weights['recon'] * loss_recon
@@ -407,6 +436,7 @@ class DLF():
                         + loss_weights['sdc'] * loss_sdc
                         + loss_weights['sia'] * loss_sia
                         + loss_weights['dqf'] * loss_dqf
+                        + loss_weights['ta_homo'] * loss_ta_homo
                     )
                 
                     combined_loss.backward()

@@ -633,3 +633,58 @@ Decision rule: prefer the alpha that recovers Corr closest to F0 while preservin
 Conclusion: F3d does not solve the Corr regression. The residual blend with B1/CG fusion hurts either the classification metrics or the regression metrics, and `alpha=0.5` is clearly unstable. Keep the F3 code as an exploratory module because F3b showed useful Acc_2/F1 and MAE movement, but do not run F3d or F3 full training now.
 
 Next step: move to F4 modality-pair aware disentanglement. F4 should start from B1 switches and keep F3 disabled by default. The design should focus on different text-audio and text-vision relations instead of further tuning dynamic quality fusion.
+
+## F4 - Modality-Pair Aware Disentanglement
+
+### Idea
+
+F4 starts from B1 and keeps F3 disabled. It follows the knowledge-base signal from MDF, TPIN, and CMDAF: text-audio and text-vision should not be handled by the same generic shared/specific rule.
+
+- F4a: text-audio homogeneity alignment. Audio often follows text affect more closely, so this variant encourages their shared sentiment representations to align.
+- F4b: text-vision complement gate. Vision can be heterogeneous, so this variant uses visual cues as a small gated complement to text-centered features instead of forcing similarity.
+
+### Switches
+
+F4a:
+
+- `use_text_audio_homogeneity_loss = True`
+- `loss_ta_homogeneity_weight = 0.03`
+- `ta_homogeneity_temperature = 0.2`
+- `ta_homogeneity_contrastive_weight = 0.5`
+
+F4b:
+
+- `use_text_vision_complement_gate = True`
+- `tv_complement_alpha = 0.2`
+- `tv_complement_hidden_dim = 50`
+
+Both variants keep:
+
+- `use_cg_mi_fusion = True`
+- `use_mi_constraint = False`
+- `use_token_alignment = True`
+- `use_causal_gate_fusion = True`
+- `use_dynamic_quality_fusion = False`
+
+### Fast screening commands
+
+```powershell
+conda run -n DLF python train_f4_ta_homo_fast.py
+conda run -n DLF python train_f4_tv_complement_fast.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\result\fast\F4a-ta-homo-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F4b-tv-complement-fast\normal\mosei.csv"
+```
+
+Confirm switches:
+
+```powershell
+Select-String ".\log\fast\F4a-ta-homo-fast\DLF-mosei.log" -Pattern "F4 pair-aware|use_text_vision_complement_gate|BEST-RELOAD"
+Select-String ".\log\fast\F4b-tv-complement-fast\DLF-mosei.log" -Pattern "F4 pair-aware|use_text_vision_complement_gate|BEST-RELOAD"
+```
+
+Decision rule: compare against F0 `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39` and F3b `43.40 / 43.89 / 81.10 / 81.03 / 61.82 / 67.16`. Promote only if Corr or MAE improves without a clear Acc_2/F1 drop, or if Acc_7/Acc_5 improves while Corr/MAE stay near F0.

@@ -223,6 +223,45 @@ class ModalityQualityFusionModule(nn.Module):
 
         return fused, weights, scores
 
+
+class TextVisionComplementGateModule(nn.Module):
+    """Use visual cues as a gated complement to the text-centered feature."""
+
+    def __init__(self, embed_dim, hidden_dim=None, alpha=0.2):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.alpha = alpha
+        self.complement = nn.Sequential(
+            nn.LayerNorm(embed_dim * 4),
+            nn.Linear(embed_dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, embed_dim),
+            nn.Tanh(),
+        )
+        self.gate = nn.Sequential(
+            nn.LayerNorm(embed_dim * 4),
+            nn.Linear(embed_dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, embed_dim),
+            nn.Sigmoid(),
+        )
+        self.out_ln = nn.LayerNorm(embed_dim)
+
+    def forward(self, text_feature, vision_feature):
+        pair_feature = torch.cat(
+            [
+                text_feature,
+                vision_feature,
+                text_feature - vision_feature,
+                text_feature * vision_feature,
+            ],
+            dim=-1,
+        )
+        gate = self.gate(pair_feature)
+        complement = self.complement(pair_feature)
+        output = self.out_ln(text_feature + self.alpha * gate * complement)
+        return output, gate
+
 # ========== DLF主模型 ==========
 
 class DLF(nn.Module):
@@ -271,6 +310,7 @@ class DLF(nn.Module):
         self.use_dynamic_quality_fusion = getattr(args, 'use_dynamic_quality_fusion', False)
         self.dqf_use_logit_disagreement = getattr(args, 'dqf_use_logit_disagreement', True)
         self.dqf_residual_alpha = getattr(args, 'dqf_residual_alpha', 1.0)
+        self.use_text_vision_complement_gate = getattr(args, 'use_text_vision_complement_gate', False)
 
         # 1. Temporal convolutional layers for initial feature
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
@@ -387,6 +427,13 @@ class DLF(nn.Module):
                     if getattr(args, 'dqf_modality_dropout', False)
                     else 0.0
                 ),
+            )
+
+        if self.use_text_vision_complement_gate:
+            self.text_vision_complement_gate = TextVisionComplementGateModule(
+                embed_dim=self.d_l,
+                hidden_dim=getattr(args, 'tv_complement_hidden_dim', self.d_l),
+                alpha=getattr(args, 'tv_complement_alpha', 0.2),
             )
         
     def get_network(self, self_type='l', layers=-1):
@@ -562,9 +609,15 @@ class DLF(nn.Module):
                       training=self.training))
         hs_proj_a_high += last_h_a
         logits_a_high = self.out_layer_a_high(hs_proj_a_high)
+        fusion_h_l = hs_proj_l_high
+        tv_complement_gate = None
+        if self.use_text_vision_complement_gate:
+            fusion_h_l, tv_complement_gate = self.text_vision_complement_gate(
+                hs_proj_l_high, hs_proj_v_high
+            )
         
         #fusion (改用LayerNorm替代sigmoid，避免梯度消失)
-        last_h_l = self.projector_ln_l(self.projector_l(hs_proj_l_high))
+        last_h_l = self.projector_ln_l(self.projector_l(fusion_h_l))
         last_h_v = self.projector_ln_v(self.projector_v(hs_proj_v_high))
         last_h_a = self.projector_ln_a(self.projector_a(hs_proj_a_high))
         c_fusion = self.projector_ln_c(self.projector_c(c_fusion))
@@ -596,7 +649,7 @@ class DLF(nn.Module):
                 # 需要将c_proj投影到统一维度 (150 -> 50)
                 c_proj_aligned = self.projector_c_aligned(c_proj)
                 fused, gates = self.causal_gate_fusion(
-                    hs_proj_l_high, hs_proj_v_high, hs_proj_a_high, c_proj_aligned
+                    fusion_h_l, hs_proj_v_high, hs_proj_a_high, c_proj_aligned
                 )
                 last_hs = self.cg_fusion_proj(fused)
             else:
@@ -616,7 +669,7 @@ class DLF(nn.Module):
                 logits_c,
             ) if self.dqf_use_logit_disagreement else None
             dqf_hs, quality_weights, quality_scores = self.dynamic_quality_fusion(
-                hs_proj_l_high,
+                fusion_h_l,
                 hs_proj_v_high,
                 hs_proj_a_high,
                 c_proj_aligned,
@@ -661,4 +714,6 @@ class DLF(nn.Module):
         if quality_weights is not None:
             res['quality_weights'] = quality_weights
             res['quality_scores'] = quality_scores
+        if tv_complement_gate is not None:
+            res['tv_complement_gate'] = tv_complement_gate
         return res

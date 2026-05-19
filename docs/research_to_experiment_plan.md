@@ -83,6 +83,20 @@ Planned experiments:
 - `F4b`: text-vision heterogeneity/complement gate only.
 - `F4c`: combine text-audio homogeneity and text-vision complement gate if either standalone variant is promising.
 
+Fast commands:
+
+```powershell
+conda run -n DLF python train_f4_ta_homo_fast.py
+conda run -n DLF python train_f4_tv_complement_fast.py
+```
+
+Read results:
+
+```powershell
+Get-Content ".\result\fast\F4a-ta-homo-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F4b-tv-complement-fast\normal\mosei.csv"
+```
+
 ## F5: Robustness Evaluation
 
 Use this after one architecture module has a promising full result.
