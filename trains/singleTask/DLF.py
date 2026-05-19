@@ -4,6 +4,7 @@ import os
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import optim
 from torch.optim.lr_scheduler import LambdaLR
 from tqdm import tqdm
@@ -144,6 +145,7 @@ class DLF():
             'specific': getattr(self.args, 'loss_s_sr_weight', 0.1),
             'sim': getattr(self.args, 'loss_sim_weight', 0.02),
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
+            'sdc': getattr(self.args, 'loss_sdc_weight', 0.02),
         }
 
     def _log_model_switches(self, model):
@@ -155,6 +157,46 @@ class DLF():
             getattr(model, 'use_token_alignment', None),
             getattr(model, 'use_causal_gate_fusion', None),
         )
+
+    def _pool_sequence(self, feature):
+        if feature.dim() == 3:
+            return feature.mean(dim=0)
+        return feature
+
+    def _pair_infonce_loss(self, left, right, temperature):
+        left = F.normalize(left, dim=1)
+        right = F.normalize(right, dim=1)
+        logits = torch.matmul(left, right.t()) / temperature
+        labels = torch.arange(left.size(0), device=left.device)
+        return 0.5 * (
+            F.cross_entropy(logits, labels) +
+            F.cross_entropy(logits.t(), labels)
+        )
+
+    def _decorrelation_loss(self, specific, common):
+        specific = self._pool_sequence(specific)
+        common = self._pool_sequence(common)
+        specific = F.normalize(specific - specific.mean(dim=0, keepdim=True), dim=1)
+        common = F.normalize(common - common.mean(dim=0, keepdim=True), dim=1)
+        corr = torch.matmul(specific.t(), common) / max(1, specific.size(0))
+        return corr.pow(2).mean()
+
+    def _stable_disentangle_loss(self, output):
+        temperature = getattr(self.args, 'sdc_temperature', 0.2)
+        shared_weight = getattr(self.args, 'sdc_shared_weight', 1.0)
+        specific_weight = getattr(self.args, 'sdc_specific_weight', 0.5)
+
+        shared_loss = (
+            self._pair_infonce_loss(output['c_l_sim'], output['c_v_sim'], temperature) +
+            self._pair_infonce_loss(output['c_l_sim'], output['c_a_sim'], temperature) +
+            self._pair_infonce_loss(output['c_v_sim'], output['c_a_sim'], temperature)
+        ) / 3.0
+        specific_loss = (
+            self._decorrelation_loss(output['s_l'], output['c_l']) +
+            self._decorrelation_loss(output['s_v'], output['c_v']) +
+            self._decorrelation_loss(output['s_a'], output['c_a'])
+        ) / 3.0
+        return shared_weight * shared_loss + specific_weight * specific_loss
 
     def do_train(self, model, dataloader, return_epoch_results=False):
 
@@ -194,6 +236,14 @@ class DLF():
             loss_weights['specific'],
             loss_weights['sim'],
             loss_weights['orth'],
+        )
+        logger.info(
+            "Stable disentangle: enabled=%s, weight=%s, shared=%s, specific=%s, temperature=%s",
+            getattr(self.args, 'use_stable_disentangle_loss', False),
+            loss_weights['sdc'],
+            getattr(self.args, 'sdc_shared_weight', 1.0),
+            getattr(self.args, 'sdc_specific_weight', 0.5),
+            getattr(self.args, 'sdc_temperature', 0.2),
         )
         
         while True:
@@ -273,12 +323,18 @@ class DLF():
 
                     # overall loss L_DLF
                     # 第一轮回退: loss_sim 保持轻量，避免压制主任务回归。
+                    loss_sdc = (
+                        self._stable_disentangle_loss(output)
+                        if getattr(self.args, 'use_stable_disentangle_loss', False)
+                        else output['output_logit'].new_tensor(0.0)
+                    )
                     combined_loss = (
                         loss_task
                         + loss_weights['recon'] * loss_recon
                         + loss_weights['specific'] * loss_s_sr
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
+                        + loss_weights['sdc'] * loss_sdc
                     )
                 
                     combined_loss.backward()

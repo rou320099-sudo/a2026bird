@@ -241,4 +241,15 @@
 - 关闭模块: `use_mi_constraint=False`
 - 作用: 作为后续所有创新模块的正式完整训练对比基线。
 - 输出目录: `result/baseline/B1-strong-r4-standard/`
+- 已完成结果: `53.60/55.18/85.88/85.76/76.23/53.67`，符合预期，作为正式强基线。
+
+### F1 稳定解耦对比约束 (2026-05-19)
+
+- 名称: `F1-sdc`
+- 模块: training-only stable disentanglement contrastive loss
+- 开关: `use_stable_disentangle_loss=True`
+- 核心: shared 表征跨模态 InfoNCE 对齐 + specific/common 去相关。
+- 快速筛选脚本: `train_f1_sdc_fast.py`
+- 完整训练脚本: `train_f1_sdc_full.py`
+- 策略: 先运行快速筛选；若相对 `F0-r4-fast-baseline` 不损伤 Acc_2/F1 且提升 Acc_7/Acc_5/Corr/MAE，再进入完整训练。
 

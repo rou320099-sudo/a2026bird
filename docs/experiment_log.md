@@ -402,3 +402,59 @@ conda run -n DLF python train_b1_strong_r4_standard.py
 Get-Content ".\log\baseline\B1-strong-r4-standard\DLF-mosei.log" -Tail 160
 Get-Content ".\result\baseline\B1-strong-r4-standard\normal\mosei.csv"
 ```
+
+### Completed B1 result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B1-strong-r4-standard | 53.60 | 55.18 | 85.88 | 85.76 | 76.23 | 53.67 | 53.68 |
+
+Conclusion: B1 reproduced the trusted R2 result and is accepted as the formal baseline for later innovation trials.
+
+## F1 - Stable Disentanglement Contrastive Loss
+
+### Idea
+
+F1 adds a training-only regularizer on top of B1. It does not change the inference architecture.
+
+- Shared alignment: use symmetric InfoNCE over `c_l_sim`, `c_v_sim`, and `c_a_sim`.
+- Specific/common separation: use a stable decorrelation loss between each modality's `s_*` and `c_*` representations.
+- Goal: replace high-variance MI-style constraints with a lower-variance contrastive disentanglement objective.
+
+### Switches
+
+- `use_stable_disentangle_loss = True`
+- `loss_sdc_weight = 0.02`
+- `sdc_shared_weight = 1.0`
+- `sdc_specific_weight = 0.5`
+- `sdc_temperature = 0.2`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f1_sdc_fast.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\log\fast\F1-sdc-fast\DLF-mosei.log" -Tail 160
+Get-Content ".\result\fast\F1-sdc-fast\normal\mosei.csv"
+```
+
+Compare against fast baseline `F0-r4-fast-baseline`: `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39`.
+
+### Full training command
+
+Run only if fast screening is promising.
+
+```powershell
+conda run -n DLF python train_f1_sdc_full.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\log\innovation\F1-sdc-full\DLF-mosei.log" -Tail 160
+Get-Content ".\result\innovation\F1-sdc-full\normal\mosei.csv"
+```
