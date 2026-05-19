@@ -64,11 +64,11 @@ Promotion rule:
 - Promote to full training only if Acc_2/F1 do not drop and at least two of Acc_7, Acc_5, Corr, and MAE improve over F0.
 - If only MAE/Corr improve but Acc_2/F1 drop, keep as analysis material but do not run full.
 - If F3a/F3b/F3c are all flat, move to F4 instead of tuning small weights.
-- If F3 improves Acc_7/Acc_5/MAE but hurts Corr, try F3d residual blend once with `alpha=0.3/0.5`. If Corr still fails to recover, move to F4.
+- F3d residual blend with `alpha=0.3/0.5` failed to recover Corr. Stop tuning F3 for now and move to F4.
 
 ## F4: Modality-Pair Aware Disentanglement
 
-Use this if F3 does not produce a clear signal.
+Use this after F3d. F3 produced a real but incomplete signal; F3d failed to stabilize Corr, so the next route should change the representation structure rather than tune dynamic quality weights.
 
 Knowledge base source: `MDF-2026`, `TPIN-2025`, and `CMDAF-2024`.
 
@@ -79,9 +79,9 @@ Hypothesis:
 
 Planned experiments:
 
-- `F4a`: separate text-audio and text-vision alignment weights.
-- `F4b`: add text-audio homogeneity loss and text-vision complement gate.
-- `F4c`: combine F4b with F3 quality weights only if each works alone.
+- `F4a`: text-audio homogeneity alignment only.
+- `F4b`: text-vision heterogeneity/complement gate only.
+- `F4c`: combine text-audio homogeneity and text-vision complement gate if either standalone variant is promising.
 
 ## F5: Robustness Evaluation
 

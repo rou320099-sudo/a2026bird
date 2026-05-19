@@ -620,3 +620,16 @@ Select-String ".\log\fast\F3d-dqf-residual-a05-fast\DLF-mosei.log" -Pattern "Dyn
 ```
 
 Decision rule: prefer the alpha that recovers Corr closest to F0 while preserving at least part of F3's Acc_7/Acc_5/MAE gain. If both fail to recover Corr, stop F3 tuning and move to F4.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F3b-dqf-dropout-fast | 43.40 | 43.89 | 81.10 | 81.03 | 61.82 | 67.16 | 67.19 | Best F3 candidate, but Corr drops |
+| F3d-dqf-residual-a03-fast | 42.15 | 42.63 | 80.46 | 80.17 | 61.71 | 67.86 | 67.85 | Reject |
+| F3d-dqf-residual-a05-fast | 43.79 | 44.00 | 79.22 | 79.39 | 59.95 | 68.61 | 68.59 | Reject |
+
+Conclusion: F3d does not solve the Corr regression. The residual blend with B1/CG fusion hurts either the classification metrics or the regression metrics, and `alpha=0.5` is clearly unstable. Keep the F3 code as an exploratory module because F3b showed useful Acc_2/F1 and MAE movement, but do not run F3d or F3 full training now.
+
+Next step: move to F4 modality-pair aware disentanglement. F4 should start from B1 switches and keep F3 disabled by default. The design should focus on different text-audio and text-vision relations instead of further tuning dynamic quality fusion.
