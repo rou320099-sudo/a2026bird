@@ -570,3 +570,16 @@ Get-Content ".\result\fast\F3c-dqf-uncertainty-fast\normal\mosei.csv"
 ```
 
 Decision rule: compare against fast baseline `F0-r4-fast-baseline`: `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39`. Promote only if Acc_2/F1 stay stable and at least two of Acc_7, Acc_5, Corr, and MAE improve.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F3a-dqf-fast | 43.79 | 44.26 | 80.88 | 80.70 | 61.69 | 67.08 | 67.11 | Promising, but Corr drops |
+| F3b-dqf-dropout-fast | 43.40 | 43.89 | 81.10 | 81.03 | 61.82 | 67.16 | 67.19 | Best balanced candidate |
+| F3c-dqf-uncertainty-fast | 43.98 | 44.45 | 80.90 | 80.72 | 61.69 | 67.09 | 67.12 | Best Acc_7/Acc_5, but Corr drops |
+
+Conclusion: F3 is effective enough to keep. All three variants improve Acc_7/Acc_5 and MAE/Loss over F0, and F3b also improves Acc_2/F1. However, all three reduce Corr, so this should not be treated as a final full-training candidate without one more stabilizing step. Do not roll back F3 code. Keep F3b as the primary branch because it has the best balance between classification stability and regression error.
+
+Next step: run a focused F3d variant that keeps F3b's modality dropout but weakens the replacement behavior by adding a residual blend with the original B1/CG fusion output. The goal is to preserve F3's Acc_7/Acc_5/MAE gains while recovering Corr. If F3d still keeps Corr below F0, move to F4 modality-pair aware disentanglement rather than tuning F3 weights repeatedly.
