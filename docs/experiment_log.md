@@ -529,3 +529,44 @@ Decision rule: promote to full training only if F2 keeps Acc_2/F1 at least stabl
 Conclusion: F2 is active and gives a weak positive fast-screening signal on Acc_2, F1, Corr, MAE, and Loss, while Acc_7/Acc_5 drop slightly. This is useful as an auxiliary idea, but the gain is too small to justify an expensive full run now. Keep the result as an exploratory record and move the main line toward a larger architecture-level module.
 
 Next direction: prioritize a larger module that can change representation/fusion behavior, not another small training-only loss. Candidate families are dynamic uncertainty-aware fusion, modality quality estimation with adaptive gating, or a retrieval/knowledge-assisted sentiment prior if external knowledge is introduced.
+
+## F3 - Dynamic Quality Fusion
+
+### Idea
+
+F3 uses the project knowledge base to move from small training-only losses to an architecture-level fusion module.
+
+Knowledge base links:
+
+- KuDA and DMIC2 suggest sample-level dynamic modality importance rather than fixed text dominance.
+- DFMU and U-MoE suggest uncertainty-aware weighting for noisy or unreliable modality signals.
+- PaSE frames modality imbalance as a contribution calibration problem.
+
+F3 adds a sample-level modality quality estimator over language, vision, audio, and common shared features. It keeps B1's token alignment and keeps MI constraint disabled, but replaces the final fusion representation when `use_dynamic_quality_fusion=True`.
+
+### Switches
+
+- `use_dynamic_quality_fusion = True`
+- `dqf_use_logit_disagreement = True`
+- `dqf_disagreement_scale = 0.5`
+- `dqf_text_prior = 0.1`
+- `dqf_modality_dropout = False/True`
+- `use_quality_uncertainty_loss = False/True`
+
+### Fast screening commands
+
+```powershell
+conda run -n DLF python train_f3_dqf_fast.py
+conda run -n DLF python train_f3_dqf_dropout_fast.py
+conda run -n DLF python train_f3_dqf_uncertainty_fast.py
+```
+
+Read:
+
+```powershell
+Get-Content ".\result\fast\F3a-dqf-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F3b-dqf-dropout-fast\normal\mosei.csv"
+Get-Content ".\result\fast\F3c-dqf-uncertainty-fast\normal\mosei.csv"
+```
+
+Decision rule: compare against fast baseline `F0-r4-fast-baseline`: `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39`. Promote only if Acc_2/F1 stay stable and at least two of Acc_7, Acc_5, Corr, and MAE improve.

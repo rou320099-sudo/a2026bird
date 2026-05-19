@@ -157,6 +157,72 @@ class CausalGatedFusionModule(nn.Module):
 
         return fused, gates
 
+
+class ModalityQualityFusionModule(nn.Module):
+    """Sample-level modality quality fusion."""
+
+    def __init__(
+        self,
+        embed_dim,
+        output_dim,
+        hidden_dim=None,
+        temperature=1.0,
+        disagreement_scale=0.5,
+        text_prior=0.1,
+        dropout_prob=0.0,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.temperature = temperature
+        self.disagreement_scale = disagreement_scale
+        self.dropout_prob = dropout_prob
+
+        self.quality_net = nn.Sequential(
+            nn.LayerNorm(embed_dim),
+            nn.Linear(embed_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.register_buffer(
+            'quality_prior',
+            torch.tensor([text_prior, 0.0, 0.0, 0.0], dtype=torch.float32),
+        )
+        self.out_proj = nn.Linear(embed_dim * 5, output_dim)
+        self.out_ln = nn.LayerNorm(output_dim)
+
+    def _apply_modality_dropout(self, scores):
+        if not self.training or self.dropout_prob <= 0:
+            return scores
+
+        keep_mask = torch.rand_like(scores) > self.dropout_prob
+        if not keep_mask.any(dim=1).all():
+            fallback = torch.zeros_like(keep_mask)
+            fallback[:, 0] = True
+            keep_mask = torch.where(keep_mask.any(dim=1, keepdim=True), keep_mask, fallback)
+        return scores.masked_fill(~keep_mask, -1e4)
+
+    def forward(self, f_l, f_v, f_a, f_c, logits=None):
+        features = [f_l, f_v, f_a, f_c]
+        scores = torch.cat([self.quality_net(feature) for feature in features], dim=-1)
+        scores = scores + self.quality_prior.to(scores.device).unsqueeze(0)
+
+        if logits is not None and self.disagreement_scale > 0:
+            logit_stack = torch.cat(logits, dim=-1).detach()
+            center = logit_stack.mean(dim=-1, keepdim=True)
+            disagreement = torch.abs(logit_stack - center)
+            scores = scores - self.disagreement_scale * disagreement
+
+        scores = self._apply_modality_dropout(scores)
+        weights = F.softmax(scores / max(self.temperature, 1e-6), dim=-1)
+
+        stacked = torch.stack(features, dim=1)
+        weighted = stacked * weights.unsqueeze(-1)
+        weighted_sum = weighted.sum(dim=1)
+        fused = torch.cat([weighted.reshape(weighted.size(0), -1), weighted_sum], dim=-1)
+        fused = self.out_ln(self.out_proj(fused))
+
+        return fused, weights, scores
+
 # ========== DLF主模型 ==========
 
 class DLF(nn.Module):
@@ -202,6 +268,8 @@ class DLF(nn.Module):
         self.use_token_alignment = getattr(args, 'use_token_alignment', True) if self.use_cg_mi_fusion else False
         self.use_causal_gate_fusion = getattr(args, 'use_causal_gate_fusion', True) if self.use_cg_mi_fusion else False
         self.mi_loss_weight = getattr(args, 'mi_loss_weight', 0.05)
+        self.use_dynamic_quality_fusion = getattr(args, 'use_dynamic_quality_fusion', False)
+        self.dqf_use_logit_disagreement = getattr(args, 'dqf_use_logit_disagreement', True)
 
         # 1. Temporal convolutional layers for initial feature
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
@@ -302,6 +370,23 @@ class DLF(nn.Module):
                 self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
                 # 替换融合输出层维度
                 self.cg_fusion_proj = nn.Linear(self.d_l * 2, combined_dim)
+
+        if self.use_dynamic_quality_fusion:
+            if not hasattr(self, 'projector_c_aligned'):
+                self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
+            self.dynamic_quality_fusion = ModalityQualityFusionModule(
+                embed_dim=self.d_l,
+                output_dim=combined_dim,
+                hidden_dim=getattr(args, 'dqf_hidden_dim', self.d_l),
+                temperature=getattr(args, 'dqf_temperature', 1.0),
+                disagreement_scale=getattr(args, 'dqf_disagreement_scale', 0.5),
+                text_prior=getattr(args, 'dqf_text_prior', 0.1),
+                dropout_prob=(
+                    getattr(args, 'dqf_modality_dropout_prob', 0.0)
+                    if getattr(args, 'dqf_modality_dropout', False)
+                    else 0.0
+                ),
+            )
         
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
@@ -482,6 +567,8 @@ class DLF(nn.Module):
         last_h_v = self.projector_ln_v(self.projector_v(hs_proj_v_high))
         last_h_a = self.projector_ln_a(self.projector_a(hs_proj_a_high))
         c_fusion = self.projector_ln_c(self.projector_c(c_fusion))
+        quality_weights = None
+        quality_scores = None
 
         # ========== CG-MI-Fusion融合逻辑 ==========
         if self.use_cg_mi_fusion:
@@ -518,6 +605,22 @@ class DLF(nn.Module):
             # 完全回退到原DLF
             last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)   
 
+        if self.use_dynamic_quality_fusion:
+            c_proj_aligned = self.projector_c_aligned(c_proj)
+            quality_logits = (
+                logits_l_high,
+                logits_v_high,
+                logits_a_high,
+                logits_c,
+            ) if self.dqf_use_logit_disagreement else None
+            last_hs, quality_weights, quality_scores = self.dynamic_quality_fusion(
+                hs_proj_l_high,
+                hs_proj_v_high,
+                hs_proj_a_high,
+                c_proj_aligned,
+                quality_logits,
+            )
+
         #prediction
         last_hs_proj = self.proj2(
             F.dropout(F.relu(self.proj1(last_hs), inplace=True), p=self.output_dropout, training=self.training))
@@ -551,4 +654,7 @@ class DLF(nn.Module):
             'logits_c': logits_c,
             'output_logit': output,
         }
+        if quality_weights is not None:
+            res['quality_weights'] = quality_weights
+            res['quality_scores'] = quality_scores
         return res

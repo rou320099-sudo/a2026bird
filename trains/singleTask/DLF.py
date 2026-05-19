@@ -147,16 +147,19 @@ class DLF():
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
             'sdc': getattr(self.args, 'loss_sdc_weight', 0.02),
             'sia': getattr(self.args, 'loss_sia_weight', 0.05),
+            'dqf': getattr(self.args, 'loss_quality_uncertainty_weight', 0.02),
         }
 
     def _log_model_switches(self, model):
         logger.info(
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
-            "use_token_alignment=%s, use_causal_gate_fusion=%s",
+            "use_token_alignment=%s, use_causal_gate_fusion=%s, "
+            "use_dynamic_quality_fusion=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
             getattr(model, 'use_causal_gate_fusion', None),
+            getattr(model, 'use_dynamic_quality_fusion', None),
         )
 
     def _pool_sequence(self, feature):
@@ -216,6 +219,27 @@ class DLF():
 
         return weighted_mae + polarity_weight * polarity_loss
 
+    def _quality_uncertainty_loss(self, output, labels):
+        if 'quality_weights' not in output:
+            return output['output_logit'].new_tensor(0.0)
+
+        temperature = getattr(self.args, 'quality_uncertainty_temperature', 0.5)
+        logits = torch.cat(
+            [
+                output['logits_l_hetero'],
+                output['logits_v_hetero'],
+                output['logits_a_hetero'],
+                output['logits_c'],
+            ],
+            dim=-1,
+        )
+        with torch.no_grad():
+            errors = torch.abs(logits - labels)
+            target_weights = F.softmax(-errors / max(temperature, 1e-6), dim=-1)
+
+        quality_weights = output['quality_weights'].clamp_min(1e-8)
+        return F.kl_div(torch.log(quality_weights), target_weights, reduction='batchmean')
+
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
@@ -270,6 +294,15 @@ class DLF():
             getattr(self.args, 'sia_intensity_alpha', 0.5),
             getattr(self.args, 'sia_polarity_weight', 0.5),
             getattr(self.args, 'sia_polarity_margin', 0.1),
+        )
+        logger.info(
+            "Dynamic quality fusion: enabled=%s, dropout=%s, dropout_prob=%s, "
+            "quality_loss=%s, quality_loss_weight=%s",
+            getattr(self.args, 'use_dynamic_quality_fusion', False),
+            getattr(self.args, 'dqf_modality_dropout', False),
+            getattr(self.args, 'dqf_modality_dropout_prob', 0.0),
+            getattr(self.args, 'use_quality_uncertainty_loss', False),
+            loss_weights['dqf'],
         )
         
         while True:
@@ -359,6 +392,11 @@ class DLF():
                         if getattr(self.args, 'use_sentiment_intensity_loss', False)
                         else output['output_logit'].new_tensor(0.0)
                     )
+                    loss_dqf = (
+                        self._quality_uncertainty_loss(output, labels)
+                        if getattr(self.args, 'use_quality_uncertainty_loss', False)
+                        else output['output_logit'].new_tensor(0.0)
+                    )
                     combined_loss = (
                         loss_task
                         + loss_weights['recon'] * loss_recon
@@ -367,6 +405,7 @@ class DLF():
                         + loss_weights['orth'] * loss_ort
                         + loss_weights['sdc'] * loss_sdc
                         + loss_weights['sia'] * loss_sia
+                        + loss_weights['dqf'] * loss_dqf
                     )
                 
                     combined_loss.backward()
