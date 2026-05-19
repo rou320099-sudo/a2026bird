@@ -458,3 +458,12 @@ Read:
 Get-Content ".\log\innovation\F1-sdc-full\DLF-mosei.log" -Tail 160
 Get-Content ".\result\innovation\F1-sdc-full\normal\mosei.csv"
 ```
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F1-sdc-fast | 42.69 | 43.16 | 80.90 | 80.58 | 62.30 | 67.37 | 67.40 | Reject full run |
+
+Conclusion: F1 does not show a meaningful fast-screening gain. Acc_2 is unchanged, F1/MAE improve only by noise-level margins, and Acc_7/Acc_5/Corr are slightly worse. Do not run `train_f1_sdc_full.py` as the next expensive full experiment.
