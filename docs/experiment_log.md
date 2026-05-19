@@ -518,3 +518,14 @@ Get-Content ".\result\innovation\F2-sia-full\normal\mosei.csv"
 ```
 
 Decision rule: promote to full training only if F2 keeps Acc_2/F1 at least stable and improves at least two of Acc_7, Acc_5, Corr, and MAE over the fast baseline.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F2-sia-fast | 42.67 | 43.14 | 81.01 | 80.71 | 62.43 | 67.25 | 67.29 | Archive as weak positive; do not run full yet |
+
+Conclusion: F2 is active and gives a weak positive fast-screening signal on Acc_2, F1, Corr, MAE, and Loss, while Acc_7/Acc_5 drop slightly. This is useful as an auxiliary idea, but the gain is too small to justify an expensive full run now. Keep the result as an exploratory record and move the main line toward a larger architecture-level module.
+
+Next direction: prioritize a larger module that can change representation/fusion behavior, not another small training-only loss. Candidate families are dynamic uncertainty-aware fusion, modality quality estimation with adaptive gating, or a retrieval/knowledge-assisted sentiment prior if external knowledge is introduced.
