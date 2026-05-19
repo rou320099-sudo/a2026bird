@@ -688,3 +688,85 @@ Select-String ".\log\fast\F4b-tv-complement-fast\DLF-mosei.log" -Pattern "F4 pai
 ```
 
 Decision rule: compare against F0 `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39` and F3b `43.40 / 43.89 / 81.10 / 81.03 / 61.82 / 67.16`. Promote only if Corr or MAE improves without a clear Acc_2/F1 drop, or if Acc_7/Acc_5 improves while Corr/MAE stay near F0.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F3b-dqf-dropout-fast | 43.40 | 43.89 | 81.10 | 81.03 | 61.82 | 67.16 | 67.19 | Keep as the best current candidate |
+| F4a-ta-homo-fast | 42.82 | 43.25 | 81.07 | 80.72 | 62.26 | 67.44 | 67.47 | Reject for now |
+| F4b-tv-complement-fast | 42.48 | 42.82 | 81.12 | 81.00 | 61.70 | 67.59 | 67.54 | Reject for now |
+
+Conclusion: F4a almost duplicates the fast baseline and does not justify a full run. F4b slightly improves Acc_2/F1, but it lowers Acc_7, Acc_5, Corr, MAE, and Loss, so it should not be retained as a mainline improvement. Keep the F4 implementation only as exploratory code for possible later redesign; do not include F4 in the next full experiment.
+
+Current best candidate for one formal run is B1 + F3b. This combines the validated B1 switches with dynamic quality fusion and modality dropout, while keeping F2, F3d, and F4 disabled to avoid stacking weak or conflicting signals.
+
+### Formal training command
+
+```powershell
+conda run -n DLF python train_b1_f3b_dqf_dropout_full.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\innovation\B1-F3b-dqf-dropout-full\normal\mosei.csv"
+Select-String ".\log\innovation\B1-F3b-dqf-dropout-full\DLF-mosei.log" -Pattern "Dynamic quality fusion|BEST-RELOAD|use_causal_gate_fusion"
+```
+
+Decision rule: compare against B1 full `53.60 / 55.18 / 85.88 / 85.76 / 76.23 / 53.67`. Save as a new main candidate only if it improves at least two of Acc_7, Acc_5, Acc_2/F1, Corr, and MAE without a severe drop in the remaining metrics. If Corr falls clearly while classification rises only slightly, keep it as an ablation result rather than the paper's main version.
+
+### Formal training result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| B1-strong-r4-standard | 53.60 | 55.18 | 85.88 | 85.76 | 76.23 | 53.67 | 53.68 | Reference |
+| B1-F3b-dqf-dropout-full | 53.77 | 55.29 | 85.80 | 85.69 | 76.22 | 53.62 | 53.62 | Keep as ablation only |
+
+Conclusion: the module is active, but the full-run effect is too small to use as a main innovation. Acc_7, Acc_5, MAE, and Loss move slightly in the desired direction, while Acc_2, F1, and Corr fall slightly. Do not promote B1+F3b to a new standard baseline. This suggests the previous changes affect the tail fusion representation but are not strong enough to change the main representation learning dynamics.
+
+## F5 - Dynamic Dominant-Modality Routing Fusion
+
+### Idea
+
+F5 stops tuning small auxiliary losses and tests one more aggressive architecture-level route inspired by KuDA and DMIC2. Instead of assuming language is always the dominant modality, the model learns sample-level routing scores for text, vision, audio, and common shared features. The dominant mixture then queries all modality tokens through cross-attention, and the updated modality tokens are fused into the final prediction representation.
+
+This is intentionally a single-shot route: if F5b fails in fast screening, stop this method family and move to a different large module instead of tuning F5 variants.
+
+### Switches
+
+- `use_dynamic_dominant_routing_fusion = True`
+- `ddrf_hidden_dim = 50`
+- `ddrf_num_heads = 5`
+- `ddrf_temperature = 0.7`
+- `ddrf_text_prior = 0.0`
+- `ddrf_dropout = 0.1`
+
+F5b keeps:
+
+- `use_cg_mi_fusion = True`
+- `use_mi_constraint = False`
+- `use_token_alignment = True`
+
+F5b disables:
+
+- `use_causal_gate_fusion = False`
+- `use_dynamic_quality_fusion = False`
+- `use_text_audio_homogeneity_loss = False`
+- `use_text_vision_complement_gate = False`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f5b_dominant_routing_fast.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\fast\F5b-dominant-routing-fast\normal\mosei.csv"
+Select-String ".\log\fast\F5b-dominant-routing-fast\DLF-mosei.log" -Pattern "F5 dominant routing|BEST-RELOAD|use_dynamic_dominant_routing_fusion"
+```
+
+Decision rule: compare against F0 fast `42.82 / 43.29 / 80.90 / 80.56 / 62.35 / 67.39` and the best prior fast candidate F3b `43.40 / 43.89 / 81.10 / 81.03 / 61.82 / 67.16`. Continue only if F5b clearly improves at least two of Acc_7, Acc_5, Corr, and MAE while keeping Acc_2/F1 near F0. If it is flat or worse, abandon F5 and switch to a new method family.

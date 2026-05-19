@@ -264,6 +264,100 @@ class TextVisionComplementGateModule(nn.Module):
 
 # ========== DLF主模型 ==========
 
+class DynamicDominantRoutingFusionModule(nn.Module):
+    """Route fusion through the sample-level dominant modality."""
+
+    def __init__(
+        self,
+        embed_dim,
+        output_dim,
+        hidden_dim=None,
+        num_heads=5,
+        temperature=0.7,
+        text_prior=0.0,
+        dropout=0.1,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.temperature = temperature
+        self.dropout_prob = dropout
+        self.modality_embed = nn.Parameter(torch.zeros(4, embed_dim))
+
+        self.route_net = nn.Sequential(
+            nn.LayerNorm(embed_dim),
+            nn.Linear(embed_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.register_buffer(
+            'route_prior',
+            torch.tensor([text_prior, 0.0, 0.0, 0.0], dtype=torch.float32),
+        )
+        self.dom_to_aux_attn = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.aux_update_attn = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.dom_ln = nn.LayerNorm(embed_dim)
+        self.aux_ln = nn.LayerNorm(embed_dim)
+        self.out_proj = nn.Linear(embed_dim * 6, output_dim)
+        self.out_ln = nn.LayerNorm(output_dim)
+
+    def _apply_route_dropout(self, scores):
+        if not self.training or self.dropout_prob <= 0:
+            return scores
+
+        keep_mask = torch.rand_like(scores) > self.dropout_prob
+        if not keep_mask.any(dim=1).all():
+            fallback = torch.ones_like(keep_mask)
+            keep_mask = torch.where(keep_mask.any(dim=1, keepdim=True), keep_mask, fallback)
+        return scores.masked_fill(~keep_mask, -1e4)
+
+    def forward(self, f_l, f_v, f_a, f_c):
+        features = torch.stack([f_l, f_v, f_a, f_c], dim=1)
+        features = features + self.modality_embed.unsqueeze(0)
+
+        scores = torch.cat(
+            [self.route_net(features[:, idx]) for idx in range(features.size(1))],
+            dim=-1,
+        )
+        scores = scores + self.route_prior.to(scores.device).unsqueeze(0)
+        scores = self._apply_route_dropout(scores)
+        route_weights = F.softmax(scores / max(self.temperature, 1e-6), dim=-1)
+
+        dominant = (features * route_weights.unsqueeze(-1)).sum(dim=1)
+        dominant_context, route_attention = self.dom_to_aux_attn(
+            dominant.unsqueeze(1),
+            features,
+            features,
+            need_weights=True,
+        )
+        dominant = self.dom_ln(dominant + dominant_context.squeeze(1))
+
+        cascade_memory = torch.cat([dominant.unsqueeze(1), features], dim=1)
+        aux_context, _ = self.aux_update_attn(features, cascade_memory, cascade_memory)
+        refined_features = self.aux_ln(features + aux_context)
+        weighted_refined = (refined_features * route_weights.unsqueeze(-1)).sum(dim=1)
+
+        fused = torch.cat(
+            [
+                refined_features.reshape(refined_features.size(0), -1),
+                dominant,
+                weighted_refined,
+            ],
+            dim=-1,
+        )
+        fused = self.out_ln(self.out_proj(fused))
+        return fused, route_weights, scores, route_attention
+
+
 class DLF(nn.Module):
     def __init__(self, args):
         super(DLF, self).__init__()
@@ -311,6 +405,11 @@ class DLF(nn.Module):
         self.dqf_use_logit_disagreement = getattr(args, 'dqf_use_logit_disagreement', True)
         self.dqf_residual_alpha = getattr(args, 'dqf_residual_alpha', 1.0)
         self.use_text_vision_complement_gate = getattr(args, 'use_text_vision_complement_gate', False)
+        self.use_dynamic_dominant_routing_fusion = getattr(
+            args,
+            'use_dynamic_dominant_routing_fusion',
+            False,
+        )
 
         # 1. Temporal convolutional layers for initial feature
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
@@ -434,6 +533,19 @@ class DLF(nn.Module):
                 embed_dim=self.d_l,
                 hidden_dim=getattr(args, 'tv_complement_hidden_dim', self.d_l),
                 alpha=getattr(args, 'tv_complement_alpha', 0.2),
+            )
+
+        if self.use_dynamic_dominant_routing_fusion:
+            if not hasattr(self, 'projector_c_aligned'):
+                self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
+            self.dynamic_dominant_routing_fusion = DynamicDominantRoutingFusionModule(
+                embed_dim=self.d_l,
+                output_dim=combined_dim,
+                hidden_dim=getattr(args, 'ddrf_hidden_dim', self.d_l),
+                num_heads=getattr(args, 'ddrf_num_heads', self.num_heads),
+                temperature=getattr(args, 'ddrf_temperature', 0.7),
+                text_prior=getattr(args, 'ddrf_text_prior', 0.0),
+                dropout=getattr(args, 'ddrf_dropout', 0.1),
             )
         
     def get_network(self, self_type='l', layers=-1):
@@ -623,6 +735,9 @@ class DLF(nn.Module):
         c_fusion = self.projector_ln_c(self.projector_c(c_fusion))
         quality_weights = None
         quality_scores = None
+        ddrf_weights = None
+        ddrf_scores = None
+        ddrf_attention = None
 
         # ========== CG-MI-Fusion融合逻辑 ==========
         if self.use_cg_mi_fusion:
@@ -678,6 +793,17 @@ class DLF(nn.Module):
             residual_alpha = max(0.0, min(1.0, self.dqf_residual_alpha))
             last_hs = residual_alpha * dqf_hs + (1.0 - residual_alpha) * base_last_hs
 
+        if self.use_dynamic_dominant_routing_fusion:
+            c_proj_aligned = self.projector_c_aligned(c_proj)
+            last_hs, ddrf_weights, ddrf_scores, ddrf_attention = (
+                self.dynamic_dominant_routing_fusion(
+                    fusion_h_l,
+                    hs_proj_v_high,
+                    hs_proj_a_high,
+                    c_proj_aligned,
+                )
+            )
+
         #prediction
         last_hs_proj = self.proj2(
             F.dropout(F.relu(self.proj1(last_hs), inplace=True), p=self.output_dropout, training=self.training))
@@ -716,4 +842,8 @@ class DLF(nn.Module):
             res['quality_scores'] = quality_scores
         if tv_complement_gate is not None:
             res['tv_complement_gate'] = tv_complement_gate
+        if ddrf_weights is not None:
+            res['ddrf_weights'] = ddrf_weights
+            res['ddrf_scores'] = ddrf_scores
+            res['ddrf_attention'] = ddrf_attention
         return res

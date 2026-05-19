@@ -155,13 +155,15 @@ class DLF():
         logger.info(
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
             "use_token_alignment=%s, use_causal_gate_fusion=%s, "
-            "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s",
+            "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s, "
+            "use_dynamic_dominant_routing_fusion=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
             getattr(model, 'use_causal_gate_fusion', None),
             getattr(model, 'use_dynamic_quality_fusion', None),
             getattr(model, 'use_text_vision_complement_gate', None),
+            getattr(model, 'use_dynamic_dominant_routing_fusion', None),
         )
 
     def _pool_sequence(self, feature):
@@ -328,6 +330,13 @@ class DLF():
             loss_weights['ta_homo'],
             getattr(self.args, 'use_text_vision_complement_gate', False),
             getattr(self.args, 'tv_complement_alpha', 0.2),
+        )
+        logger.info(
+            "F5 dominant routing: enabled=%s, temperature=%s, text_prior=%s, dropout=%s",
+            getattr(self.args, 'use_dynamic_dominant_routing_fusion', False),
+            getattr(self.args, 'ddrf_temperature', 0.7),
+            getattr(self.args, 'ddrf_text_prior', 0.0),
+            getattr(self.args, 'ddrf_dropout', 0.1),
         )
         
         while True:
