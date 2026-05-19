@@ -363,3 +363,42 @@ conda run -n DLF python train_fast_candidate.py
 - If Acc_2/F1 are clearly worse than the R4/R2 reference trend, reject the module.
 - If Acc_7/Acc_5/Corr/MAE improve without damaging Acc_2/F1, promote the candidate to a full training script.
 - If only Corr/MAE improve while Acc_2/F1 drop, do not promote to full training yet.
+
+## Baseline B1 - strong R4 standard
+
+### Definition
+
+B1 is the unified full-training baseline for all later innovation trials.
+
+Enabled:
+- `use_cg_mi_fusion = True`
+- `use_token_alignment = True`
+- `use_causal_gate_fusion = True`
+
+Disabled:
+- `use_mi_constraint = False`
+
+### Rationale
+
+- R3 ablations show that removing TokenAlignment, CausalGateFusion, or CG-MI Fusion does not improve the target-critical Acc_2/F1 metrics.
+- The MI constraint remains disabled because it is high-variance and was not part of the trusted best record.
+- Later innovation modules should be compared against B1, not against the weaker ablation variants.
+
+### Full training command
+
+```powershell
+conda run -n DLF python train_b1_strong_r4_standard.py
+```
+
+### Output paths
+
+- Log: `log/baseline/B1-strong-r4-standard/DLF-mosei.log`
+- Result: `result/baseline/B1-strong-r4-standard/normal/mosei.csv`
+- Checkpoints: `pt/baseline/B1-strong-r4-standard/`
+
+### Result reading commands
+
+```powershell
+Get-Content ".\log\baseline\B1-strong-r4-standard\DLF-mosei.log" -Tail 160
+Get-Content ".\result\baseline\B1-strong-r4-standard\normal\mosei.csv"
+```

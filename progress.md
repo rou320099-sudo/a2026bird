@@ -233,3 +233,12 @@
 - 正式 `train.py` 不传这些参数，仍保持全量训练。
 - 快速筛选只判断方向，不作为论文最终结果。
 
+### B1 强基线标准版 (2026-05-19)
+
+- 名称: `B1-strong-r4-standard`
+- 训练脚本: `train_b1_strong_r4_standard.py`
+- 保留模块: `use_cg_mi_fusion=True`, `use_token_alignment=True`, `use_causal_gate_fusion=True`
+- 关闭模块: `use_mi_constraint=False`
+- 作用: 作为后续所有创新模块的正式完整训练对比基线。
+- 输出目录: `result/baseline/B1-strong-r4-standard/`
+
