@@ -157,54 +157,6 @@ class CausalGatedFusionModule(nn.Module):
 
         return fused, gates
 
-class ReliabilityResidualFusionModule(nn.Module):
-    """Language-guided reliability residual fusion.
-
-    Keeps the original DLF concat fusion as the backbone and only adds a small
-    gated residual to audio/video features.
-    """
-    def __init__(self, embed_dim, shared_dim, hidden_dim=32, residual_alpha=0.2):
-        super().__init__()
-        self.residual_alpha = residual_alpha
-        pair_dim = embed_dim * 4
-        self.pair_score = nn.Sequential(
-            nn.Linear(pair_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 1),
-            nn.Sigmoid()
-        )
-        self.context_score = nn.Sequential(
-            nn.Linear(embed_dim + shared_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 1),
-            nn.Sigmoid()
-        )
-
-    def _score_pair(self, lang_feat, modal_feat):
-        pair_feat = torch.cat([
-            lang_feat,
-            modal_feat,
-            torch.abs(lang_feat - modal_feat),
-            lang_feat * modal_feat
-        ], dim=-1)
-        return self.pair_score(pair_feat)
-
-    def forward(self, f_l, f_v, f_a, f_c):
-        base = torch.cat([f_l, f_v, f_a, f_c], dim=1)
-        gate_v = self._score_pair(f_l, f_v)
-        gate_a = self._score_pair(f_l, f_a)
-        gate_c = self.context_score(torch.cat([f_l, f_c], dim=-1))
-
-        residual = torch.cat([
-            torch.zeros_like(f_l),
-            gate_v * f_v,
-            gate_a * f_a,
-            gate_c * f_c,
-        ], dim=1)
-        fused = base + self.residual_alpha * residual
-        gates = torch.cat([gate_v, gate_a, gate_c], dim=-1)
-        return fused, gates
-
 # ========== DLF主模型 ==========
 
 class DLF(nn.Module):
@@ -247,11 +199,8 @@ class DLF(nn.Module):
         # ========== CG-MI-Fusion模块开关 (消融实验控制) ==========
         self.use_cg_mi_fusion = getattr(args, 'use_cg_mi_fusion', False)
         self.use_mi_constraint = getattr(args, 'use_mi_constraint', True) if self.use_cg_mi_fusion else False
-        self.use_token_alignment = getattr(args, 'use_token_alignment', False) if self.use_cg_mi_fusion else False
-        self.use_lfa_token_prealign = getattr(args, 'use_lfa_token_prealign', False)
+        self.use_token_alignment = getattr(args, 'use_token_alignment', True) if self.use_cg_mi_fusion else False
         self.use_causal_gate_fusion = getattr(args, 'use_causal_gate_fusion', True) if self.use_cg_mi_fusion else False
-        self.use_reliability_residual_fusion = getattr(args, 'use_reliability_residual_fusion', False)
-        self.token_align_alpha = getattr(args, 'token_align_alpha', 0.2)
         self.mi_loss_weight = getattr(args, 'mi_loss_weight', 0.05)
 
         # 1. Temporal convolutional layers for initial feature
@@ -341,8 +290,8 @@ class DLF(nn.Module):
                 mi_estimator_dim = getattr(args, 'mi_estimator_dim', 128)
                 self.mi_constraint = MIConstraintModule(self.d_l, mi_estimator_dim)
 
-            # Token级对齐模块：新版本在LFA前使用，旧post-LFA位置已废弃
-            if self.use_lfa_token_prealign:
+            # Token级对齐模块
+            if self.use_token_alignment:
                 token_align_heads = getattr(args, 'token_align_heads', 5)
                 self.token_alignment = TokenAlignmentModule(self.d_l, token_align_heads)
 
@@ -353,16 +302,6 @@ class DLF(nn.Module):
                 self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
                 # 替换融合输出层维度
                 self.cg_fusion_proj = nn.Linear(self.d_l * 2, combined_dim)
-
-        if self.use_reliability_residual_fusion:
-            reliability_hidden_dim = getattr(args, 'reliability_hidden_dim', 32)
-            reliability_residual_alpha = getattr(args, 'reliability_residual_alpha', 0.2)
-            self.reliability_residual_fusion = ReliabilityResidualFusionModule(
-                self.d_l,
-                3 * self.d_l,
-                reliability_hidden_dim,
-                reliability_residual_alpha,
-            )
         
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
@@ -497,23 +436,16 @@ class DLF(nn.Module):
         c_proj += c_fusion                       
         logits_c = self.out_layer_c(c_proj)     
         
-        # TokenAlignment前移到LFA前，使aligned A/V真正参与A/V -> L交互。
-        lfa_s_l, lfa_s_v, lfa_s_a = s_l, s_v, s_a
-        if self.use_lfa_token_prealign:
-            aligned_v, aligned_a = self.token_alignment(lfa_s_l, lfa_s_v, lfa_s_a)
-            lfa_s_v = lfa_s_v + self.token_align_alpha * aligned_v
-            lfa_s_a = lfa_s_a + self.token_align_alpha * aligned_a
-
         # LFA
         # L --> L                
-        h_ls = lfa_s_l
+        h_ls = s_l                     
         h_ls = self.trans_l_mem(h_ls)  
         if type(h_ls) == tuple:
             h_ls = h_ls[0]
         last_h_l = last_hs = h_ls[-1]  
 
         # A --> L
-        h_l_with_as = self.trans_l_with_a(lfa_s_l, lfa_s_a, lfa_s_a)
+        h_l_with_as = self.trans_l_with_a(s_l, s_a, s_a) 
         h_as = h_l_with_as
         h_as = self.trans_a_mem(h_as)
         if type(h_as) == tuple:
@@ -521,7 +453,7 @@ class DLF(nn.Module):
         last_h_a = last_hs = h_as[-1]  
 
         # V --> L
-        h_l_with_vs = self.trans_l_with_v(lfa_s_l, lfa_s_v, lfa_s_v)
+        h_l_with_vs = self.trans_l_with_v(s_l, s_v, s_v)  
         h_vs = h_l_with_vs
         h_vs = self.trans_v_mem(h_vs)
         if type(h_vs) == tuple:
@@ -552,12 +484,7 @@ class DLF(nn.Module):
         c_fusion = self.projector_ln_c(self.projector_c(c_fusion))
 
         # ========== CG-MI-Fusion融合逻辑 ==========
-        reliability_gates = None
-        if self.use_reliability_residual_fusion:
-            last_hs, reliability_gates = self.reliability_residual_fusion(
-                last_h_l, last_h_v, last_h_a, c_fusion
-            )
-        elif self.use_cg_mi_fusion:
+        if self.use_cg_mi_fusion:
             # MI约束计算
             if self.use_mi_constraint:
                 # 提取s和c的最后时间步特征用于MI计算
@@ -568,6 +495,13 @@ class DLF(nn.Module):
                 c_v_last = c_v[-1]
                 c_a_last = c_a[-1]
                 mi_loss = self.mi_constraint(s_l_last, s_v_last, s_a_last, c_l_last, c_v_last, c_a_last)
+
+            # Token级对齐 (增强s_l与s_v/s_a的对齐)
+            if self.use_token_alignment:
+                aligned_v, aligned_a = self.token_alignment(s_l, s_v, s_a)
+                # 提高对齐特征的贡献 0.1→0.3
+                s_v = s_v + 0.3 * aligned_v
+                s_a = s_a + 0.3 * aligned_a
 
             # 因果门控融合 (替换原concat融合)
             if self.use_causal_gate_fusion:
@@ -616,6 +550,5 @@ class DLF(nn.Module):
             'logits_a_hetero': logits_a_high,
             'logits_c': logits_c,
             'output_logit': output,
-            'reliability_gates': reliability_gates,
         }
         return res

@@ -149,14 +149,11 @@ class DLF():
     def _log_model_switches(self, model):
         logger.info(
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
-            "use_token_alignment=%s, use_lfa_token_prealign=%s, "
-            "use_causal_gate_fusion=%s, use_reliability_residual_fusion=%s",
+            "use_token_alignment=%s, use_causal_gate_fusion=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
-            getattr(model, 'use_lfa_token_prealign', None),
             getattr(model, 'use_causal_gate_fusion', None),
-            getattr(model, 'use_reliability_residual_fusion', None),
         )
 
     def do_train(self, model, dataloader, return_epoch_results=False):
@@ -171,7 +168,7 @@ class DLF():
         optimizer = self._build_optimizer(model[0])
         # Warmup+CosineDecay替代ReduceLROnPlateau
         # 估算最大epoch数(早停前的理论上限)
-        max_epochs = self.args.early_stop * 6  # 保守估计
+        max_epochs = getattr(self.args, 'max_epochs', self.args.early_stop * 6)
         scheduler = self._build_scheduler(optimizer, dataloader, total_epochs=max_epochs)
 
         epochs, best_epoch = 0, 0
@@ -349,6 +346,16 @@ class DLF():
             if epochs - best_epoch >= self.args.early_stop:
                 logger.info(
                     "Early stop: best_epoch=%s, best_%s=%s, checkpoint=%s",
+                    best_epoch,
+                    self.args.KeyEval,
+                    round(best_valid, 4),
+                    self.args['model_save_path'],
+                )
+                return epoch_results if return_epoch_results else None
+            if epochs >= max_epochs:
+                logger.info(
+                    "Max epochs reached: max_epochs=%s, best_epoch=%s, best_%s=%s, checkpoint=%s",
+                    max_epochs,
                     best_epoch,
                     self.args.KeyEval,
                     round(best_valid, 4),

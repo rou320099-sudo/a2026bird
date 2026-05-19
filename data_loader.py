@@ -69,6 +69,8 @@ class MMDataset(Dataset):
 
         if 'need_normalized' in self.args and self.args['need_normalized']:
             self.__normalize()
+
+        self.__apply_sample_limit()
     
     def __init_mosei(self):
         return self.__init_mosi()
@@ -106,6 +108,36 @@ class MMDataset(Dataset):
 
         self.vision[self.vision != self.vision] = 0
         self.audio[self.audio != self.audio] = 0
+
+    def __apply_sample_limit(self):
+        limit = self.args.get(f'{self.mode}_sample_limit', None)
+        if limit in (None, 0, "0", ""):
+            return
+
+        total = len(self.labels['M'])
+        if isinstance(limit, float) and 0 < limit <= 1:
+            sample_count = int(total * limit)
+        else:
+            sample_count = int(limit)
+        sample_count = max(1, min(sample_count, total))
+        if sample_count == total:
+            return
+
+        seed = int(self.args.get('cur_seed', 1111))
+        mode_offset = {'train': 0, 'valid': 1, 'test': 2}.get(self.mode, 3)
+        rng = np.random.default_rng(seed + mode_offset)
+        indices = np.sort(rng.choice(total, sample_count, replace=False))
+
+        self.text = self.text[indices]
+        self.vision = self.vision[indices]
+        self.audio = self.audio[indices]
+        self.raw_text = np.asarray(self.raw_text, dtype=object)[indices].tolist()
+        self.ids = np.asarray(self.ids, dtype=object)[indices].tolist()
+        self.labels = {key: value[indices] for key, value in self.labels.items()}
+        if not self.args['need_data_aligned']:
+            self.audio_lengths = np.asarray(self.audio_lengths, dtype=object)[indices].tolist()
+            self.vision_lengths = np.asarray(self.vision_lengths, dtype=object)[indices].tolist()
+        logger.info(f"{self.mode} sample limit applied: {sample_count}/{total}")
         
     def __len__(self):
         return len(self.labels['M'])

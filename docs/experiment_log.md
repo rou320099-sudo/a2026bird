@@ -315,3 +315,51 @@ Get-Content ".\result\r5\{GROUP}\normal\mosei.csv"
 - 如果 `R5-prealign-only` 提升 Acc_7/Acc_5/Corr，说明 TokenAlignment 前移有效。
 - 如果 full 不如单模块，后续只保留表现更好的单模块。
 - 如果三组都没有提升，下一轮转向 stable disentanglement contrastive loss。
+
+## Run 5 Result - R5 modules rejected
+
+### Completed groups
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| R5-reliability-only | 53.70 | 55.31 | 85.44 | 85.34 | 76.53 | 53.50 | Reject as mainline |
+| R5-prealign-only | 53.66 | 55.12 | 85.17 | 84.92 | 75.68 | 53.94 | Reject as mainline |
+
+### Conclusion
+
+- The R5 switches were active in the logs, so this was a real module test rather than a configuration miss.
+- Neither completed group improved the target-critical Acc_2/F1 metrics over the trusted R2/R4 records.
+- Reliability residual showed a small Corr/MAE direction, but the Acc_2/F1 cost makes it unsuitable as the next baseline.
+- R5 module code is rolled back to `exp-r4-reverted-baseline`; these results are kept only as a failed-trial record.
+
+## Fast Screening Protocol
+
+### Purpose
+
+Use `train_fast_candidate.py` to screen candidate modules before spending 4-5 hours on a full MOSEI run.
+
+### Command
+
+```powershell
+conda run -n DLF python train_fast_candidate.py
+```
+
+### Output paths
+
+- Log: `log/fast/F0-r4-fast-baseline/DLF-mosei.log`
+- Result: `result/fast/F0-r4-fast-baseline/normal/mosei.csv`
+- Checkpoints: `pt/fast/F0-r4-fast-baseline/`
+
+### Screening defaults
+
+- `train_sample_limit = 0.25`
+- full validation/test sets by default
+- `early_stop = 2`
+- `max_epochs = 6`
+- `freeze_bert_layers = 12`
+
+### Decision rule
+
+- If Acc_2/F1 are clearly worse than the R4/R2 reference trend, reject the module.
+- If Acc_7/Acc_5/Corr/MAE improve without damaging Acc_2/F1, promote the candidate to a full training script.
+- If only Corr/MAE improve while Acc_2/F1 drop, do not promote to full training yet.
