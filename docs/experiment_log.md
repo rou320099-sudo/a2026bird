@@ -822,3 +822,16 @@ Read after training:
 Get-Content ".\result\innovation\F5b-dominant-routing-full-s2222\normal\mosei.csv"
 Select-String ".\log\innovation\F5b-dominant-routing-full-s2222\DLF-mosei.log" -Pattern "F5 dominant routing|BEST-RELOAD|use_dynamic_dominant_routing_fusion"
 ```
+
+### Second full-seed result
+
+| Group | Seed | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| B1-strong-r4-standard | 1111 | 53.60 | 55.18 | 85.88 | 85.76 | 76.23 | 53.67 | 53.68 | Reference |
+| F5b-dominant-routing-full | 1111 | 54.02 | 55.42 | 85.97 | 85.95 | 76.63 | 53.34 | 53.37 | Positive |
+| F5b-dominant-routing-full-s2222 | 2222 | 53.66 | 55.27 | 85.44 | 85.37 | 76.68 | 53.45 | 53.42 | Mixed |
+| F5b two-run average | 1111/2222 | 53.84 | 55.35 | 85.71 | 85.66 | 76.66 | 53.40 | 53.40 | Candidate, not final baseline |
+
+Conclusion: F5b is stable on Corr and MAE, and it keeps small Acc_7/Acc_5 gains on average. However, the second seed lowers Acc_2 and F1 below B1, so F5b should not yet replace B1 as the unconditional standard baseline for all future experiments. Keep B1 as the official comparison baseline, and keep F5b as the current main candidate framework.
+
+Next direction: keep F5b's routing architecture, but add a classification-stability mechanism rather than changing routing hyperparameters. The target is to preserve F5b's Corr/MAE gain while recovering Acc_2/F1. The next experiment should be a single focused route, such as polarity-aware calibration on top of F5b, and should be abandoned if it does not recover Acc_2/F1 quickly.
