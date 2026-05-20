@@ -465,6 +465,118 @@ class DynamicModalityGraphFusionModule(nn.Module):
         return fused, edge_weights, readout_weights, edge_scores
 
 
+class AffectiveSemanticTokenFusionModule(nn.Module):
+    """Text-guided affective tokens for nonverbal semantic fusion."""
+
+    def __init__(
+        self,
+        embed_dim,
+        output_dim,
+        num_tokens=4,
+        num_heads=5,
+        hidden_dim=None,
+        dropout=0.1,
+        residual_alpha=0.8,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.num_tokens = num_tokens
+        self.residual_alpha = residual_alpha
+        self.affective_tokens = nn.Parameter(torch.empty(num_tokens, embed_dim))
+        self.nonverbal_embed = nn.Parameter(torch.zeros(3, embed_dim))
+
+        self.condition_proj = nn.Sequential(
+            nn.LayerNorm(embed_dim * 2),
+            nn.Linear(embed_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_tokens * embed_dim),
+        )
+        self.token_to_nonverbal = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.text_to_token = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.token_ln = nn.LayerNorm(embed_dim)
+        self.text_ln = nn.LayerNorm(embed_dim)
+        self.readout_gate = nn.Sequential(
+            nn.LayerNorm(embed_dim),
+            nn.Linear(embed_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.affect_gate = nn.Sequential(
+            nn.LayerNorm(embed_dim * 4),
+            nn.Linear(embed_dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, embed_dim),
+            nn.Sigmoid(),
+        )
+        self.out_proj = nn.Linear(embed_dim * 6, output_dim)
+        self.out_ln = nn.LayerNorm(output_dim)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.normal_(self.affective_tokens, mean=0.0, std=0.02)
+
+    def forward(self, f_l, f_v, f_a, f_c):
+        batch = f_l.size(0)
+        nonverbal_memory = torch.stack([f_v, f_a, f_c], dim=1)
+        nonverbal_memory = nonverbal_memory + self.nonverbal_embed.unsqueeze(0)
+
+        condition = torch.cat([f_l, f_c], dim=-1)
+        conditioned_tokens = self.condition_proj(condition)
+        conditioned_tokens = conditioned_tokens.view(batch, self.num_tokens, -1)
+        tokens = self.affective_tokens.unsqueeze(0) + conditioned_tokens
+
+        token_context, token_attention = self.token_to_nonverbal(
+            tokens,
+            nonverbal_memory,
+            nonverbal_memory,
+            need_weights=True,
+        )
+        tokens = self.token_ln(tokens + self.dropout(token_context))
+
+        text_context, text_attention = self.text_to_token(
+            f_l.unsqueeze(1),
+            tokens,
+            tokens,
+            need_weights=True,
+        )
+        text_context = text_context.squeeze(1)
+
+        token_scores = self.readout_gate(tokens).squeeze(-1)
+        token_weights = F.softmax(token_scores, dim=-1)
+        affect_readout = (tokens * token_weights.unsqueeze(-1)).sum(dim=1)
+
+        gate_input = torch.cat(
+            [
+                f_l,
+                text_context,
+                torch.abs(f_l - text_context),
+                f_l * text_context,
+            ],
+            dim=-1,
+        )
+        affect_gate = self.affect_gate(gate_input)
+        affect_anchor = self.text_ln(
+            f_l + self.residual_alpha * affect_gate * text_context
+        )
+
+        fused = torch.cat(
+            [f_l, f_v, f_a, f_c, affect_readout, affect_anchor],
+            dim=-1,
+        )
+        fused = self.out_ln(self.out_proj(fused))
+        return fused, token_weights, affect_gate, token_attention, text_attention
+
+
 class DLF(nn.Module):
     def __init__(self, args):
         super(DLF, self).__init__()
@@ -520,6 +632,11 @@ class DLF(nn.Module):
         self.use_dynamic_modality_graph_fusion = getattr(
             args,
             'use_dynamic_modality_graph_fusion',
+            False,
+        )
+        self.use_affective_semantic_token_fusion = getattr(
+            args,
+            'use_affective_semantic_token_fusion',
             False,
         )
 
@@ -670,6 +787,19 @@ class DLF(nn.Module):
                 num_layers=getattr(args, 'dmgf_num_layers', 2),
                 dropout=getattr(args, 'dmgf_dropout', 0.1),
                 disagreement_scale=getattr(args, 'dmgf_disagreement_scale', 0.3),
+            )
+
+        if self.use_affective_semantic_token_fusion:
+            if not hasattr(self, 'projector_c_aligned'):
+                self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
+            self.affective_semantic_token_fusion = AffectiveSemanticTokenFusionModule(
+                embed_dim=self.d_l,
+                output_dim=combined_dim,
+                num_tokens=getattr(args, 'astf_num_tokens', 4),
+                num_heads=getattr(args, 'astf_num_heads', self.num_heads),
+                hidden_dim=getattr(args, 'astf_hidden_dim', self.d_l),
+                dropout=getattr(args, 'astf_dropout', 0.1),
+                residual_alpha=getattr(args, 'astf_residual_alpha', 0.8),
             )
         
     def get_network(self, self_type='l', layers=-1):
@@ -865,6 +995,10 @@ class DLF(nn.Module):
         dmgf_edges = None
         dmgf_readout = None
         dmgf_scores = None
+        astf_token_weights = None
+        astf_gate = None
+        astf_token_attention = None
+        astf_text_attention = None
 
         # ========== CG-MI-Fusion融合逻辑 ==========
         if self.use_cg_mi_fusion:
@@ -949,6 +1083,21 @@ class DLF(nn.Module):
                 )
             )
 
+        if self.use_affective_semantic_token_fusion:
+            c_proj_aligned = self.projector_c_aligned(c_proj)
+            (
+                last_hs,
+                astf_token_weights,
+                astf_gate,
+                astf_token_attention,
+                astf_text_attention,
+            ) = self.affective_semantic_token_fusion(
+                fusion_h_l,
+                hs_proj_v_high,
+                hs_proj_a_high,
+                c_proj_aligned,
+            )
+
         #prediction
         last_hs_proj = self.proj2(
             F.dropout(F.relu(self.proj1(last_hs), inplace=True), p=self.output_dropout, training=self.training))
@@ -995,4 +1144,9 @@ class DLF(nn.Module):
             res['dmgf_edges'] = dmgf_edges
             res['dmgf_readout'] = dmgf_readout
             res['dmgf_scores'] = dmgf_scores
+        if astf_token_weights is not None:
+            res['astf_token_weights'] = astf_token_weights
+            res['astf_gate'] = astf_gate
+            res['astf_token_attention'] = astf_token_attention
+            res['astf_text_attention'] = astf_text_attention
         return res

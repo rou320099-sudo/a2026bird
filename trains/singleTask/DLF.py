@@ -156,7 +156,8 @@ class DLF():
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
             "use_token_alignment=%s, use_causal_gate_fusion=%s, "
             "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s, "
-            "use_dynamic_dominant_routing_fusion=%s, use_dynamic_modality_graph_fusion=%s",
+            "use_dynamic_dominant_routing_fusion=%s, use_dynamic_modality_graph_fusion=%s, "
+            "use_affective_semantic_token_fusion=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
@@ -165,6 +166,7 @@ class DLF():
             getattr(model, 'use_text_vision_complement_gate', None),
             getattr(model, 'use_dynamic_dominant_routing_fusion', None),
             getattr(model, 'use_dynamic_modality_graph_fusion', None),
+            getattr(model, 'use_affective_semantic_token_fusion', None),
         )
 
     def _pool_sequence(self, feature):
@@ -346,6 +348,16 @@ class DLF():
             getattr(self.args, 'dmgf_hidden_dim', 50),
             getattr(self.args, 'dmgf_dropout', 0.1),
             getattr(self.args, 'dmgf_disagreement_scale', 0.3),
+        )
+        logger.info(
+            "F7 affective semantic token: enabled=%s, tokens=%s, heads=%s, hidden=%s, "
+            "dropout=%s, residual_alpha=%s",
+            getattr(self.args, 'use_affective_semantic_token_fusion', False),
+            getattr(self.args, 'astf_num_tokens', 4),
+            getattr(self.args, 'astf_num_heads', 5),
+            getattr(self.args, 'astf_hidden_dim', 50),
+            getattr(self.args, 'astf_dropout', 0.1),
+            getattr(self.args, 'astf_residual_alpha', 0.8),
         )
         
         while True:

@@ -884,3 +884,60 @@ Decision rule: compare first against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 6
 ### Training entry cleanup
 
 Removed obsolete entrypoints for failed or non-mainline routes: F1, F2, F3, F4, and the B1+F3b full script. Kept B1, generic fast screening, ablation scripts, and F5b scripts for reproducible comparison and rollback.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F5b-dominant-routing-fast | 44.37 | 44.90 | 81.23 | 81.19 | 62.46 | 66.45 | 66.45 | Best fast candidate |
+| F6-dynamic-graph-fast | 42.78 | 43.29 | 81.01 | 80.68 | 61.81 | 67.56 | 67.58 | Reject |
+
+Conclusion: F6 was active (`use_dynamic_modality_graph_fusion=True`) but did not beat F5b fast on any core target. Acc_7, Acc_5, Corr, MAE, and Loss are all worse than F5b, and the small Acc_2/F1 movement is not enough to justify a full run. Do not tune F6 further; keep it only as a failed large-route experiment.
+
+## F7 - Affective Semantic Token Fusion
+
+### Idea
+
+F7 switches from graph weighting to nonverbal affective semantic tokenization. It is inspired by DEVA's textual emotional description direction and MEMMI's text-guided nonverbal enhancement: audio, vision, and shared common features are condensed into a small set of learnable affective tokens, then the text-centered representation reads these tokens before final prediction.
+
+This route is more suitable for a paper innovation claim than another small gate because it changes the semantic role of nonverbal modalities: instead of treating audio/vision only as raw complementary vectors, it creates an intermediate affective semantic layer.
+
+### Switches
+
+- `use_affective_semantic_token_fusion = True`
+- `astf_num_tokens = 4`
+- `astf_num_heads = 5`
+- `astf_hidden_dim = 50`
+- `astf_dropout = 0.1`
+- `astf_residual_alpha = 0.8`
+
+F7 keeps:
+
+- `use_cg_mi_fusion = True`
+- `use_mi_constraint = False`
+- `use_token_alignment = True`
+
+F7 disables:
+
+- `use_causal_gate_fusion = False`
+- `use_dynamic_quality_fusion = False`
+- `use_dynamic_dominant_routing_fusion = False`
+- `use_dynamic_modality_graph_fusion = False`
+- `use_text_audio_homogeneity_loss = False`
+- `use_text_vision_complement_gate = False`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f7_affective_token_fast.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\fast\F7-affective-token-fast\normal\mosei.csv"
+Select-String ".\log\fast\F7-affective-token-fast\DLF-mosei.log" -Pattern "F7 affective semantic token|BEST-RELOAD|use_affective_semantic_token_fusion"
+```
+
+Decision rule: compare against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`, not only F0. Promote F7 only if it improves at least two of Acc_7, Acc_5, Corr, and MAE while keeping Acc_2/F1 close to F5b. If it is flat or worse, do not tune token count/dropout first; move to the more aggressive two-stage denoise/complement route.
