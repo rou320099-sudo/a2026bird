@@ -157,7 +157,8 @@ class DLF():
             "use_token_alignment=%s, use_causal_gate_fusion=%s, "
             "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s, "
             "use_dynamic_dominant_routing_fusion=%s, use_dynamic_modality_graph_fusion=%s, "
-            "use_affective_semantic_token_fusion=%s, use_two_stage_denoise_complement=%s",
+            "use_affective_semantic_token_fusion=%s, use_two_stage_denoise_complement=%s, "
+            "use_core_lfa_upgrade=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
@@ -168,6 +169,7 @@ class DLF():
             getattr(model, 'use_dynamic_modality_graph_fusion', None),
             getattr(model, 'use_affective_semantic_token_fusion', None),
             getattr(model, 'use_two_stage_denoise_complement', None),
+            getattr(model, 'use_core_lfa_upgrade', None),
         )
 
     def _pool_sequence(self, feature):
@@ -369,6 +371,16 @@ class DLF():
             getattr(self.args, 'tdc_dropout', 0.1),
             getattr(self.args, 'tdc_denoise_alpha', 0.5),
             getattr(self.args, 'tdc_complement_alpha', 0.5),
+        )
+        logger.info(
+            "F10 core LFA upgrade: enabled=%s, heads=%s, hidden=%s, dropout=%s, "
+            "text_alpha=%s, nonverbal_alpha=%s",
+            getattr(self.args, 'use_core_lfa_upgrade', False),
+            getattr(self.args, 'clfa_num_heads', 5),
+            getattr(self.args, 'clfa_hidden_dim', 50),
+            getattr(self.args, 'clfa_dropout', 0.1),
+            getattr(self.args, 'clfa_text_alpha', 0.5),
+            getattr(self.args, 'clfa_nonverbal_alpha', 0.8),
         )
         
         while True:

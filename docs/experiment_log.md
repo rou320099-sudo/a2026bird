@@ -1029,3 +1029,60 @@ Recommended design:
 ### Next fast-screening decision rule
 
 Promote only if F9 improves Acc_2/F1 or Acc_7/Acc_5 over F5b fast without worsening MAE by more than a small margin. If F9 improves classification but hurts Corr/MAE, use it as an ablation only.
+
+### Route update
+
+F9 is not implemented for now. The user judged that optimization-target exploration has limited paper value and requested a return to module or architecture upgrades. The next route therefore avoids tail-level small changes and focuses on replacing a core DLF component.
+
+## F10 - Core LFA Replacement
+
+### Idea
+
+F10 targets the core Language-Focused Attractor rather than the final fusion tail. It replaces the original high-level path:
+
+- `trans_l_mem`
+- `trans_l_with_a + trans_a_mem`
+- `trans_l_with_v + trans_v_mem`
+
+with a language-guided interaction module inspired by ALMT/TETFN-style text-guided nonverbal focusing. The new module uses language self-attention, text-to-audio attention, text-to-vision attention, and a text-to-nonverbal bridge. It produces the three high-level features that the original DLF heads consume: text, audio-guided, and vision-guided representations.
+
+This is a core replacement because when `use_core_lfa_upgrade=True`, the old LFA interaction path is bypassed. The downstream high-level heads and final fusion remain unchanged, so the experiment isolates whether replacing LFA itself helps.
+
+### Switches
+
+- `use_core_lfa_upgrade = True`
+- `clfa_num_heads = 5`
+- `clfa_hidden_dim = 50`
+- `clfa_dropout = 0.1`
+- `clfa_text_alpha = 0.5`
+- `clfa_nonverbal_alpha = 0.8`
+
+F10 keeps:
+
+- `use_cg_mi_fusion = True`
+- `use_mi_constraint = False`
+- `use_token_alignment = True`
+
+F10 disables:
+
+- `use_causal_gate_fusion = False`
+- `use_dynamic_quality_fusion = False`
+- `use_dynamic_dominant_routing_fusion = False`
+- `use_dynamic_modality_graph_fusion = False`
+- `use_affective_semantic_token_fusion = False`
+- `use_two_stage_denoise_complement = False`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f10_core_lfa_fast.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\fast\F10-core-lfa-fast\normal\mosei.csv"
+Select-String ".\log\fast\F10-core-lfa-fast\DLF-mosei.log" -Pattern "F10 core LFA upgrade|BEST-RELOAD|use_core_lfa_upgrade"
+```
+
+Decision rule: compare against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`. F10 is worth keeping if it improves at least two of Acc_7, Acc_5, Corr, and MAE, or if it clearly beats F0 while preserving Acc_2/F1 and offers a stronger architecture story. If F10 is weak, the next architecture route should replace or augment the shared/specific disentanglement encoders rather than LFA.

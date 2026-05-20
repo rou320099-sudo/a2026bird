@@ -757,6 +757,161 @@ class TwoStageDenoiseComplementModule(nn.Module):
         )
 
 
+class CoreLanguageGuidedInteractionModule(nn.Module):
+    """Replace LFA with language-guided core cross-modal interaction."""
+
+    def __init__(
+        self,
+        embed_dim,
+        num_heads=5,
+        hidden_dim=None,
+        dropout=0.1,
+        text_alpha=0.5,
+        nonverbal_alpha=0.8,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.text_alpha = text_alpha
+        self.nonverbal_alpha = nonverbal_alpha
+
+        self.language_self_attn = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.text_to_audio = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.text_to_vision = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.text_to_nonverbal = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.branch_ln = nn.ModuleList([nn.LayerNorm(embed_dim) for _ in range(4)])
+        self.branch_ffn = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim),
+                    nn.Linear(embed_dim, hidden_dim * 2),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim * 2, embed_dim),
+                    nn.Dropout(dropout),
+                )
+                for _ in range(3)
+            ]
+        )
+        self.relevance_gate = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim * 4),
+                    nn.Linear(embed_dim * 4, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, embed_dim),
+                    nn.Sigmoid(),
+                )
+                for _ in range(2)
+            ]
+        )
+        self.text_gate = nn.Sequential(
+            nn.LayerNorm(embed_dim * 4),
+            nn.Linear(embed_dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, embed_dim),
+            nn.Sigmoid(),
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def _seq_to_batch(self, feature):
+        return feature.transpose(0, 1)
+
+    def _batch_to_seq(self, feature):
+        return feature.transpose(0, 1)
+
+    def _pair_feature(self, left, right):
+        return torch.cat([left, right, torch.abs(left - right), left * right], dim=-1)
+
+    def _refine_branch(self, branch, idx):
+        return self.branch_ln[idx](branch + self.branch_ffn[idx](branch))
+
+    def forward(self, s_l, s_v, s_a):
+        l_seq = self._seq_to_batch(s_l)
+        v_seq = self._seq_to_batch(s_v)
+        a_seq = self._seq_to_batch(s_a)
+
+        l_self, l_self_attn = self.language_self_attn(
+            l_seq,
+            l_seq,
+            l_seq,
+            need_weights=True,
+        )
+        l_anchor = self.branch_ln[0](l_seq + self.dropout(l_self))
+        l_summary = l_anchor.mean(dim=1)
+
+        a_summary = a_seq.mean(dim=1)
+        v_summary = v_seq.mean(dim=1)
+        a_gate = self.relevance_gate[0](self._pair_feature(l_summary, a_summary))
+        v_gate = self.relevance_gate[1](self._pair_feature(l_summary, v_summary))
+
+        a_context, a_attn = self.text_to_audio(
+            l_anchor,
+            a_seq,
+            a_seq,
+            need_weights=True,
+        )
+        v_context, v_attn = self.text_to_vision(
+            l_anchor,
+            v_seq,
+            v_seq,
+            need_weights=True,
+        )
+
+        a_branch = l_anchor + self.nonverbal_alpha * a_gate.unsqueeze(1) * self.dropout(a_context)
+        v_branch = l_anchor + self.nonverbal_alpha * v_gate.unsqueeze(1) * self.dropout(v_context)
+        a_branch = self._refine_branch(a_branch, 1)
+        v_branch = self._refine_branch(v_branch, 2)
+
+        nonverbal_memory = torch.cat([a_context, v_context], dim=1)
+        nv_summary = nonverbal_memory.mean(dim=1)
+        l_gate = self.text_gate(self._pair_feature(l_summary, nv_summary))
+        l_context, l_nv_attn = self.text_to_nonverbal(
+            l_anchor,
+            nonverbal_memory,
+            nonverbal_memory,
+            need_weights=True,
+        )
+        l_branch = l_anchor + self.text_alpha * l_gate.unsqueeze(1) * self.dropout(l_context)
+        l_branch = self._refine_branch(l_branch, 0)
+
+        gates = torch.stack([l_gate, v_gate, a_gate], dim=1)
+        attentions = {
+            'language_self': l_self_attn,
+            'text_to_audio': a_attn,
+            'text_to_vision': v_attn,
+            'text_to_nonverbal': l_nv_attn,
+        }
+        return (
+            self._batch_to_seq(l_branch)[-1],
+            self._batch_to_seq(v_branch)[-1],
+            self._batch_to_seq(a_branch)[-1],
+            gates,
+            attentions,
+        )
+
+
 class DLF(nn.Module):
     def __init__(self, args):
         super(DLF, self).__init__()
@@ -824,6 +979,7 @@ class DLF(nn.Module):
             'use_two_stage_denoise_complement',
             False,
         )
+        self.use_core_lfa_upgrade = getattr(args, 'use_core_lfa_upgrade', False)
 
         # 1. Temporal convolutional layers for initial feature
         self.proj_l = nn.Conv1d(self.orig_d_l, self.d_l, kernel_size=args.conv1d_kernel_size_l, padding=0, bias=False)
@@ -996,6 +1152,16 @@ class DLF(nn.Module):
                 denoise_alpha=getattr(args, 'tdc_denoise_alpha', 0.5),
                 complement_alpha=getattr(args, 'tdc_complement_alpha', 0.5),
             )
+
+        if self.use_core_lfa_upgrade:
+            self.core_lfa_upgrade = CoreLanguageGuidedInteractionModule(
+                embed_dim=self.d_l,
+                num_heads=getattr(args, 'clfa_num_heads', self.num_heads),
+                hidden_dim=getattr(args, 'clfa_hidden_dim', self.d_l),
+                dropout=getattr(args, 'clfa_dropout', 0.1),
+                text_alpha=getattr(args, 'clfa_text_alpha', 0.5),
+                nonverbal_alpha=getattr(args, 'clfa_nonverbal_alpha', 0.8),
+            )
         
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
@@ -1147,29 +1313,40 @@ class DLF(nn.Module):
         c_proj += c_fusion                       
         logits_c = self.out_layer_c(c_proj)     
         
-        # LFA
-        # L --> L                
-        h_ls = s_l                     
-        h_ls = self.trans_l_mem(h_ls)  
-        if type(h_ls) == tuple:
-            h_ls = h_ls[0]
-        last_h_l = last_hs = h_ls[-1]  
+        core_lfa_gates = None
+        core_lfa_attentions = None
+        if self.use_core_lfa_upgrade:
+            (
+                last_h_l,
+                last_h_v,
+                last_h_a,
+                core_lfa_gates,
+                core_lfa_attentions,
+            ) = self.core_lfa_upgrade(s_l, s_v, s_a)
+        else:
+            # LFA
+            # L --> L
+            h_ls = s_l
+            h_ls = self.trans_l_mem(h_ls)
+            if type(h_ls) == tuple:
+                h_ls = h_ls[0]
+            last_h_l = last_hs = h_ls[-1]
 
-        # A --> L
-        h_l_with_as = self.trans_l_with_a(s_l, s_a, s_a) 
-        h_as = h_l_with_as
-        h_as = self.trans_a_mem(h_as)
-        if type(h_as) == tuple:
-            h_as = h_as[0]
-        last_h_a = last_hs = h_as[-1]  
+            # A --> L
+            h_l_with_as = self.trans_l_with_a(s_l, s_a, s_a)
+            h_as = h_l_with_as
+            h_as = self.trans_a_mem(h_as)
+            if type(h_as) == tuple:
+                h_as = h_as[0]
+            last_h_a = last_hs = h_as[-1]
 
-        # V --> L
-        h_l_with_vs = self.trans_l_with_v(s_l, s_v, s_v)  
-        h_vs = h_l_with_vs
-        h_vs = self.trans_v_mem(h_vs)
-        if type(h_vs) == tuple:
-            h_vs = h_vs[0]
-        last_h_v = last_hs = h_vs[-1]  
+            # V --> L
+            h_l_with_vs = self.trans_l_with_v(s_l, s_v, s_v)
+            h_vs = h_l_with_vs
+            h_vs = self.trans_v_mem(h_vs)
+            if type(h_vs) == tuple:
+                h_vs = h_vs[0]
+            last_h_v = last_hs = h_vs[-1]
 
 
         hs_proj_l_high = self.proj2_l_high(
@@ -1365,4 +1542,7 @@ class DLF(nn.Module):
             res['tdc_quality'] = tdc_quality
             res['tdc_gates'] = tdc_gates
             res['tdc_attentions'] = tdc_attentions
+        if core_lfa_gates is not None:
+            res['core_lfa_gates'] = core_lfa_gates
+            res['core_lfa_attentions'] = core_lfa_attentions
         return res
