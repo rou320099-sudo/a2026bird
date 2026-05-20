@@ -797,3 +797,28 @@ Select-String ".\log\innovation\F5b-dominant-routing-full\DLF-mosei.log" -Patter
 ```
 
 Full-run decision rule: compare against B1 full `53.60 / 55.18 / 85.88 / 85.76 / 76.23 / 53.67`. If F5b improves at least two of Acc_7, Acc_5, Corr, and MAE while keeping Acc_2/F1 close to B1, promote it to the new main candidate. If the full run is flat despite the fast gain, keep it as a strong ablation and switch method families.
+
+### Formal training result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| B1-strong-r4-standard | 53.60 | 55.18 | 85.88 | 85.76 | 76.23 | 53.67 | 53.68 | Previous standard baseline |
+| B1-F3b-dqf-dropout-full | 53.77 | 55.29 | 85.80 | 85.69 | 76.22 | 53.62 | 53.62 | Ablation only |
+| F5b-dominant-routing-full | 54.02 | 55.42 | 85.97 | 85.95 | 76.63 | 53.34 | 53.37 | New main candidate |
+
+Conclusion: F5b transfers from fast screening to full training. It improves every tracked metric over B1, with the clearest gains on Acc_7, Corr, MAE, and Loss. Keep F5b as the current main candidate and archive this state.
+
+Next training plan: do not tune small F5 hyperparameters immediately. First confirm whether the F5b gain is stable with one additional full-seed validation. If the second full run stays above B1 on most metrics, then treat F5b as the paper's main improved framework and move to a new, complementary large module only if more target margin is still needed.
+
+Recommended next command:
+
+```powershell
+conda run -n DLF python train_f5b_dominant_routing_full_seed2222.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\innovation\F5b-dominant-routing-full-s2222\normal\mosei.csv"
+Select-String ".\log\innovation\F5b-dominant-routing-full-s2222\DLF-mosei.log" -Pattern "F5 dominant routing|BEST-RELOAD|use_dynamic_dominant_routing_fusion"
+```
