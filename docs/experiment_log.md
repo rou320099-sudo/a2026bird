@@ -1111,3 +1111,15 @@ Select-String ".\log\innovation\F10-core-lfa-full\DLF-mosei.log" -Pattern "F10 c
 ```
 
 Full-run decision rule: compare against B1 full `53.60 / 55.18 / 85.88 / 85.76 / 76.23 / 53.67` and F5b full seed1111 `54.02 / 55.42 / 85.97 / 85.95 / 76.63 / 53.34`. Promote F10 only if the full run keeps the Acc_2/F1/Corr advantage without sacrificing Acc_7/Acc_5 too much. If it only improves Corr but loses classification, keep it as an architecture ablation rather than the main method.
+
+### Formal training result
+
+| Group | Seed | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| B1-strong-r4-standard | 1111 | 53.60 | 55.18 | 85.88 | 85.76 | 76.23 | 53.67 | 53.68 | Official baseline |
+| F5b-dominant-routing-full | 1111 | 54.02 | 55.42 | 85.97 | 85.95 | 76.63 | 53.34 | 53.37 | Strong routing candidate |
+| F10-core-lfa-full | 1111 | 54.26 | 55.78 | 85.69 | 85.65 | 76.99 | 53.12 | 53.10 | Keep as core LFA candidate |
+
+Conclusion: F10 should be kept. It improves B1 on Acc_7, Acc_5, Corr, MAE, and Loss, and it also beats F5b seed1111 on Acc_7, Acc_5, Corr, MAE, and Loss. The weakness is Acc_2/F1, where F10 is slightly below B1 and F5b. This means F10 is not yet a final all-metric replacement, but it is the strongest architecture-level result so far for fine-grained/regression-oriented metrics.
+
+Interpretation: replacing the core LFA path is more promising than adding tail-level fusion modules. The next planning step should be interactive rather than another blind experiment. The key decision is whether to consolidate around F10 as the paper's architectural innovation and search for a complementary way to recover Acc_2/F1, or to first validate F10 stability with another seed.
