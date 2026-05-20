@@ -358,6 +358,113 @@ class DynamicDominantRoutingFusionModule(nn.Module):
         return fused, route_weights, scores, route_attention
 
 
+class DynamicModalityGraphFusionModule(nn.Module):
+    """Build a sample-specific modality graph and read out a fusion feature."""
+
+    def __init__(
+        self,
+        embed_dim,
+        output_dim,
+        hidden_dim=None,
+        num_layers=2,
+        dropout=0.1,
+        disagreement_scale=0.3,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.num_nodes = 4
+        self.num_layers = num_layers
+        self.disagreement_scale = disagreement_scale
+        self.node_embed = nn.Parameter(torch.zeros(self.num_nodes, embed_dim))
+        edge_dim = embed_dim * 4 + 1
+
+        self.edge_mlp = nn.Sequential(
+            nn.LayerNorm(edge_dim),
+            nn.Linear(edge_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.message_proj = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim),
+                    nn.Linear(embed_dim, embed_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.update_proj = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim * 2),
+                    nn.Linear(embed_dim * 2, embed_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.node_ln = nn.ModuleList([nn.LayerNorm(embed_dim) for _ in range(num_layers)])
+        self.readout_gate = nn.Sequential(
+            nn.LayerNorm(embed_dim),
+            nn.Linear(embed_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.out_proj = nn.Linear(embed_dim * 5, output_dim)
+        self.out_ln = nn.LayerNorm(output_dim)
+
+    def _edge_logits(self, nodes, logits=None):
+        batch, num_nodes, embed_dim = nodes.size()
+        src = nodes.unsqueeze(1).expand(batch, num_nodes, num_nodes, embed_dim)
+        dst = nodes.unsqueeze(2).expand(batch, num_nodes, num_nodes, embed_dim)
+
+        if logits is None:
+            disagreement = nodes.new_zeros(batch, num_nodes, num_nodes, 1)
+        else:
+            logit_stack = torch.cat(logits, dim=-1).detach()
+            disagreement = torch.abs(
+                logit_stack.unsqueeze(1) - logit_stack.unsqueeze(2)
+            ).unsqueeze(-1)
+
+        edge_feature = torch.cat(
+            [dst, src, torch.abs(dst - src), dst * src, disagreement],
+            dim=-1,
+        )
+        edge_scores = self.edge_mlp(edge_feature).squeeze(-1)
+        if self.disagreement_scale > 0:
+            edge_scores = edge_scores - self.disagreement_scale * disagreement.squeeze(-1)
+
+        eye = torch.eye(num_nodes, dtype=torch.bool, device=nodes.device).unsqueeze(0)
+        return edge_scores.masked_fill(eye, -1e4)
+
+    def forward(self, f_l, f_v, f_a, f_c, logits=None):
+        nodes = torch.stack([f_l, f_v, f_a, f_c], dim=1)
+        nodes = nodes + self.node_embed.unsqueeze(0)
+        edge_scores = self._edge_logits(nodes, logits)
+        edge_weights = F.softmax(edge_scores, dim=-1)
+
+        for layer_idx in range(self.num_layers):
+            messages = self.message_proj[layer_idx](nodes)
+            aggregated = torch.matmul(edge_weights, messages)
+            update_input = torch.cat([nodes, aggregated], dim=-1)
+            update = self.update_proj[layer_idx](update_input)
+            nodes = self.node_ln[layer_idx](nodes + update)
+            if layer_idx + 1 < self.num_layers:
+                edge_scores = self._edge_logits(nodes, logits)
+                edge_weights = F.softmax(edge_scores, dim=-1)
+
+        readout_scores = self.readout_gate(nodes).squeeze(-1)
+        readout_weights = F.softmax(readout_scores, dim=-1)
+        graph_readout = (nodes * readout_weights.unsqueeze(-1)).sum(dim=1)
+        fused = torch.cat([nodes.reshape(nodes.size(0), -1), graph_readout], dim=-1)
+        fused = self.out_ln(self.out_proj(fused))
+        return fused, edge_weights, readout_weights, edge_scores
+
+
 class DLF(nn.Module):
     def __init__(self, args):
         super(DLF, self).__init__()
@@ -408,6 +515,11 @@ class DLF(nn.Module):
         self.use_dynamic_dominant_routing_fusion = getattr(
             args,
             'use_dynamic_dominant_routing_fusion',
+            False,
+        )
+        self.use_dynamic_modality_graph_fusion = getattr(
+            args,
+            'use_dynamic_modality_graph_fusion',
             False,
         )
 
@@ -546,6 +658,18 @@ class DLF(nn.Module):
                 temperature=getattr(args, 'ddrf_temperature', 0.7),
                 text_prior=getattr(args, 'ddrf_text_prior', 0.0),
                 dropout=getattr(args, 'ddrf_dropout', 0.1),
+            )
+
+        if self.use_dynamic_modality_graph_fusion:
+            if not hasattr(self, 'projector_c_aligned'):
+                self.projector_c_aligned = nn.Linear(self.d_l * 3, self.d_l)
+            self.dynamic_modality_graph_fusion = DynamicModalityGraphFusionModule(
+                embed_dim=self.d_l,
+                output_dim=combined_dim,
+                hidden_dim=getattr(args, 'dmgf_hidden_dim', self.d_l),
+                num_layers=getattr(args, 'dmgf_num_layers', 2),
+                dropout=getattr(args, 'dmgf_dropout', 0.1),
+                disagreement_scale=getattr(args, 'dmgf_disagreement_scale', 0.3),
             )
         
     def get_network(self, self_type='l', layers=-1):
@@ -738,6 +862,9 @@ class DLF(nn.Module):
         ddrf_weights = None
         ddrf_scores = None
         ddrf_attention = None
+        dmgf_edges = None
+        dmgf_readout = None
+        dmgf_scores = None
 
         # ========== CG-MI-Fusion融合逻辑 ==========
         if self.use_cg_mi_fusion:
@@ -804,6 +931,24 @@ class DLF(nn.Module):
                 )
             )
 
+        if self.use_dynamic_modality_graph_fusion:
+            c_proj_aligned = self.projector_c_aligned(c_proj)
+            graph_logits = (
+                logits_l_high,
+                logits_v_high,
+                logits_a_high,
+                logits_c,
+            )
+            last_hs, dmgf_edges, dmgf_readout, dmgf_scores = (
+                self.dynamic_modality_graph_fusion(
+                    fusion_h_l,
+                    hs_proj_v_high,
+                    hs_proj_a_high,
+                    c_proj_aligned,
+                    graph_logits,
+                )
+            )
+
         #prediction
         last_hs_proj = self.proj2(
             F.dropout(F.relu(self.proj1(last_hs), inplace=True), p=self.output_dropout, training=self.training))
@@ -846,4 +991,8 @@ class DLF(nn.Module):
             res['ddrf_weights'] = ddrf_weights
             res['ddrf_scores'] = ddrf_scores
             res['ddrf_attention'] = ddrf_attention
+        if dmgf_edges is not None:
+            res['dmgf_edges'] = dmgf_edges
+            res['dmgf_readout'] = dmgf_readout
+            res['dmgf_scores'] = dmgf_scores
         return res

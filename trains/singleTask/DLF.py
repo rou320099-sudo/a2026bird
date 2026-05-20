@@ -156,7 +156,7 @@ class DLF():
             "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
             "use_token_alignment=%s, use_causal_gate_fusion=%s, "
             "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s, "
-            "use_dynamic_dominant_routing_fusion=%s",
+            "use_dynamic_dominant_routing_fusion=%s, use_dynamic_modality_graph_fusion=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
@@ -164,6 +164,7 @@ class DLF():
             getattr(model, 'use_dynamic_quality_fusion', None),
             getattr(model, 'use_text_vision_complement_gate', None),
             getattr(model, 'use_dynamic_dominant_routing_fusion', None),
+            getattr(model, 'use_dynamic_modality_graph_fusion', None),
         )
 
     def _pool_sequence(self, feature):
@@ -337,6 +338,14 @@ class DLF():
             getattr(self.args, 'ddrf_temperature', 0.7),
             getattr(self.args, 'ddrf_text_prior', 0.0),
             getattr(self.args, 'ddrf_dropout', 0.1),
+        )
+        logger.info(
+            "F6 modality graph: enabled=%s, layers=%s, hidden=%s, dropout=%s, disagreement_scale=%s",
+            getattr(self.args, 'use_dynamic_modality_graph_fusion', False),
+            getattr(self.args, 'dmgf_num_layers', 2),
+            getattr(self.args, 'dmgf_hidden_dim', 50),
+            getattr(self.args, 'dmgf_dropout', 0.1),
+            getattr(self.args, 'dmgf_disagreement_scale', 0.3),
         )
         
         while True:

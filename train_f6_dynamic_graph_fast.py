@@ -1,10 +1,13 @@
 """
-Fast screening for F4a: text-audio homogeneity alignment.
+Fast screening for F6: dynamic modality graph fusion.
+
+F6 is a framework-level route: text, vision, audio, and shared common features
+become graph nodes with sample-specific edges and graph readout fusion.
 """
 from run import DLF_run
 
 
-EXPERIMENT_NAME = 'F4a-ta-homo-fast'
+EXPERIMENT_NAME = 'F6-dynamic-graph-fast'
 
 FAST_CONFIG = {
     'train_sample_limit': 0.25,
@@ -13,20 +16,23 @@ FAST_CONFIG = {
     'freeze_bert_layers': 12,
 }
 
-F4A_CONFIG = {
+F6_CONFIG = {
     'use_cg_mi_fusion': True,
     'use_mi_constraint': False,
     'use_token_alignment': True,
-    'use_causal_gate_fusion': True,
+    'use_causal_gate_fusion': False,
     'use_stable_disentangle_loss': False,
     'use_sentiment_intensity_loss': False,
     'use_dynamic_quality_fusion': False,
     'use_quality_uncertainty_loss': False,
-    'use_text_audio_homogeneity_loss': True,
-    'loss_ta_homogeneity_weight': 0.03,
-    'ta_homogeneity_temperature': 0.2,
-    'ta_homogeneity_contrastive_weight': 0.5,
+    'use_text_audio_homogeneity_loss': False,
     'use_text_vision_complement_gate': False,
+    'use_dynamic_dominant_routing_fusion': False,
+    'use_dynamic_modality_graph_fusion': True,
+    'dmgf_hidden_dim': 50,
+    'dmgf_num_layers': 2,
+    'dmgf_dropout': 0.1,
+    'dmgf_disagreement_scale': 0.3,
 }
 
 
@@ -43,6 +49,6 @@ if __name__ == '__main__':
         is_training=True,
         config={
             **FAST_CONFIG,
-            **F4A_CONFIG,
+            **F6_CONFIG,
         },
     )

@@ -835,3 +835,52 @@ Select-String ".\log\innovation\F5b-dominant-routing-full-s2222\DLF-mosei.log" -
 Conclusion: F5b is stable on Corr and MAE, and it keeps small Acc_7/Acc_5 gains on average. However, the second seed lowers Acc_2 and F1 below B1, so F5b should not yet replace B1 as the unconditional standard baseline for all future experiments. Keep B1 as the official comparison baseline, and keep F5b as the current main candidate framework.
 
 Next direction: keep F5b's routing architecture, but add a classification-stability mechanism rather than changing routing hyperparameters. The target is to preserve F5b's Corr/MAE gain while recovering Acc_2/F1. The next experiment should be a single focused route, such as polarity-aware calibration on top of F5b, and should be abandoned if it does not recover Acc_2/F1 quickly.
+
+## F6 - Dynamic Modality Graph Fusion
+
+### Idea
+
+F6 follows the next-stage improvement plan and moves from dynamic routing to dynamic graph interaction. It treats text, vision, audio, and common shared features as graph nodes, learns sample-specific directed edge weights, performs lightweight message passing, and uses graph readout as the final fusion representation.
+
+This route is larger than F5b because it changes the interaction structure, not only the modality weighting. It is inspired by GSIFN/SSU-style structure-aware fusion and DMIC2-style sample-level modality relations.
+
+### Switches
+
+- `use_dynamic_modality_graph_fusion = True`
+- `dmgf_hidden_dim = 50`
+- `dmgf_num_layers = 2`
+- `dmgf_dropout = 0.1`
+- `dmgf_disagreement_scale = 0.3`
+
+F6 keeps:
+
+- `use_cg_mi_fusion = True`
+- `use_mi_constraint = False`
+- `use_token_alignment = True`
+
+F6 disables:
+
+- `use_causal_gate_fusion = False`
+- `use_dynamic_quality_fusion = False`
+- `use_dynamic_dominant_routing_fusion = False`
+- `use_text_audio_homogeneity_loss = False`
+- `use_text_vision_complement_gate = False`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f6_dynamic_graph_fast.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\fast\F6-dynamic-graph-fast\normal\mosei.csv"
+Select-String ".\log\fast\F6-dynamic-graph-fast\DLF-mosei.log" -Pattern "F6 modality graph|BEST-RELOAD|use_dynamic_modality_graph_fusion"
+```
+
+Decision rule: compare first against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`. If F6 does not clearly improve Acc_7, Acc_5, or MAE, do not tune F6. Switch to F7 affective semantic token. If F6 is better than F5b fast on at least two core metrics and does not hurt Acc_2/F1, then create a full-training script.
+
+### Training entry cleanup
+
+Removed obsolete entrypoints for failed or non-mainline routes: F1, F2, F3, F4, and the B1+F3b full script. Kept B1, generic fast screening, ablation scripts, and F5b scripts for reproducible comparison and rollback.
