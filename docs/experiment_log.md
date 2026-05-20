@@ -999,3 +999,33 @@ Select-String ".\log\fast\F8-denoise-complement-fast\DLF-mosei.log" -Pattern "F8
 ```
 
 Decision rule: compare against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`. F8 should be promoted only if it improves at least two of Acc_7, Acc_5, Corr, and MAE without a large Acc_2/F1 drop. If it fails, the next route should change the optimization target, not only the module structure.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F5b-dominant-routing-fast | 44.37 | 44.90 | 81.23 | 81.19 | 62.46 | 66.45 | 66.45 | Best fast candidate |
+| F8-denoise-complement-fast | 43.36 | 43.61 | 80.60 | 80.64 | 61.61 | 67.45 | 67.40 | Reject |
+
+Conclusion: F8 was active (`use_two_stage_denoise_complement=True`) and injected before reconstruction, low-level heads, LFA, high-level heads, and final fusion, so this was not a shallow attachment failure. It still did not beat F5b fast, and it did not even clearly beat F0 on Corr/MAE. Do not run a full F8 experiment.
+
+Interpretation: F6/F7/F8 show that changing fusion topology alone is not enough in this project. The metrics remain close because the strong text/LFA backbone and the current regression-centered loss absorb many structural changes. The next route should change the optimization signal so that training directly cares about ordinal classification boundaries and polarity stability, not only L1-style regression loss.
+
+## F9 - Ordinal Polarity-Aware Optimization
+
+### Idea
+
+F9 should keep the strongest structural candidate as the comparison anchor and change the training objective. The module should add auxiliary ordinal/polarity supervision on top of existing logits, so the model is pushed to improve Acc_7, Acc_5, Acc_2, and F1 while preserving Corr/MAE.
+
+Recommended design:
+
+- keep B1 as the official comparison baseline;
+- keep F5b as the strongest structural candidate;
+- add an optional ordinal classification head or differentiable ordinal-bin loss from `output_logit`;
+- add a polarity consistency loss around the zero boundary;
+- log every auxiliary loss term separately so it is clear that the new route affects optimization, not just architecture.
+
+### Next fast-screening decision rule
+
+Promote only if F9 improves Acc_2/F1 or Acc_7/Acc_5 over F5b fast without worsening MAE by more than a small margin. If F9 improves classification but hurts Corr/MAE, use it as an ablation only.
