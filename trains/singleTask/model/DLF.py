@@ -577,6 +577,186 @@ class AffectiveSemanticTokenFusionModule(nn.Module):
         return fused, token_weights, affect_gate, token_attention, text_attention
 
 
+class TwoStageDenoiseComplementModule(nn.Module):
+    """Early denoising and text-guided complementation for sequence features."""
+
+    def __init__(
+        self,
+        embed_dim,
+        num_heads=5,
+        hidden_dim=None,
+        dropout=0.1,
+        denoise_alpha=0.5,
+        complement_alpha=0.5,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.denoise_alpha = denoise_alpha
+        self.complement_alpha = complement_alpha
+        self.denoisers = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv1d(embed_dim, embed_dim, kernel_size=3, padding=1, groups=embed_dim),
+                    nn.Conv1d(embed_dim, embed_dim, kernel_size=1),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Conv1d(embed_dim, embed_dim, kernel_size=1),
+                )
+                for _ in range(6)
+            ]
+        )
+        self.feature_ln = nn.ModuleList([nn.LayerNorm(embed_dim) for _ in range(6)])
+        self.quality_net = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim * 2),
+                    nn.Linear(embed_dim * 2, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, 1),
+                    nn.Sigmoid(),
+                )
+                for _ in range(3)
+            ]
+        )
+        self.s_text_to_v = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.s_text_to_a = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.c_text_to_v = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.c_text_to_a = nn.MultiheadAttention(
+            embed_dim,
+            num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.complement_gates = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim * 4),
+                    nn.Linear(embed_dim * 4, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, embed_dim),
+                    nn.Sigmoid(),
+                )
+                for _ in range(4)
+            ]
+        )
+        self.output_ln = nn.ModuleList([nn.LayerNorm(embed_dim) for _ in range(4)])
+        self.dropout = nn.Dropout(dropout)
+
+    def _pool(self, feature):
+        return feature.mean(dim=-1)
+
+    def _denoise(self, feature, block_idx, quality):
+        residual = self.denoisers[block_idx](feature)
+        strength = (1.0 - quality).unsqueeze(-1)
+        updated = feature + self.denoise_alpha * strength * residual
+        updated = updated.transpose(1, 2)
+        updated = self.feature_ln[block_idx](updated)
+        return updated.transpose(1, 2)
+
+    def _quality(self, specific, common, idx):
+        pooled = torch.cat([self._pool(specific), self._pool(common)], dim=-1)
+        return self.quality_net[idx](pooled)
+
+    def _complement(self, target, memory, attention, gate_idx, quality):
+        target_seq = target.transpose(1, 2)
+        memory_seq = memory.transpose(1, 2)
+        context, attn = attention(target_seq, memory_seq, memory_seq, need_weights=True)
+
+        target_pool = target_seq.mean(dim=1)
+        context_pool = context.mean(dim=1)
+        gate_feature = torch.cat(
+            [
+                target_pool,
+                context_pool,
+                torch.abs(target_pool - context_pool),
+                target_pool * context_pool,
+            ],
+            dim=-1,
+        )
+        gate = self.complement_gates[gate_idx](gate_feature)
+        strength = (1.0 - quality).clamp(0.0, 1.0)
+        updated = target_seq + self.complement_alpha * strength.unsqueeze(1) * gate.unsqueeze(1) * context
+        updated = self.output_ln[gate_idx](updated)
+        return updated.transpose(1, 2), gate, attn
+
+    def forward(self, s_l, s_v, s_a, c_l, c_v, c_a):
+        quality_l = self._quality(s_l, c_l, 0)
+        quality_v = self._quality(s_v, c_v, 1)
+        quality_a = self._quality(s_a, c_a, 2)
+
+        s_l_d = self._denoise(s_l, 0, quality_l)
+        s_v_d = self._denoise(s_v, 1, quality_v)
+        s_a_d = self._denoise(s_a, 2, quality_a)
+        c_l_d = self._denoise(c_l, 3, quality_l)
+        c_v_d = self._denoise(c_v, 4, quality_v)
+        c_a_d = self._denoise(c_a, 5, quality_a)
+
+        s_v_o, s_v_gate, s_v_attn = self._complement(
+            s_v_d,
+            s_l_d,
+            self.s_text_to_v,
+            0,
+            quality_v,
+        )
+        s_a_o, s_a_gate, s_a_attn = self._complement(
+            s_a_d,
+            s_l_d,
+            self.s_text_to_a,
+            1,
+            quality_a,
+        )
+        c_v_o, c_v_gate, c_v_attn = self._complement(
+            c_v_d,
+            c_l_d,
+            self.c_text_to_v,
+            2,
+            quality_v,
+        )
+        c_a_o, c_a_gate, c_a_attn = self._complement(
+            c_a_d,
+            c_l_d,
+            self.c_text_to_a,
+            3,
+            quality_a,
+        )
+
+        quality = torch.cat([quality_l, quality_v, quality_a], dim=-1)
+        gates = torch.stack([s_v_gate, s_a_gate, c_v_gate, c_a_gate], dim=1)
+        return (
+            s_l_d,
+            s_v_o,
+            s_a_o,
+            c_l_d,
+            c_v_o,
+            c_a_o,
+            quality,
+            gates,
+            {
+                's_v': s_v_attn,
+                's_a': s_a_attn,
+                'c_v': c_v_attn,
+                'c_a': c_a_attn,
+            },
+        )
+
+
 class DLF(nn.Module):
     def __init__(self, args):
         super(DLF, self).__init__()
@@ -637,6 +817,11 @@ class DLF(nn.Module):
         self.use_affective_semantic_token_fusion = getattr(
             args,
             'use_affective_semantic_token_fusion',
+            False,
+        )
+        self.use_two_stage_denoise_complement = getattr(
+            args,
+            'use_two_stage_denoise_complement',
             False,
         )
 
@@ -801,6 +986,16 @@ class DLF(nn.Module):
                 dropout=getattr(args, 'astf_dropout', 0.1),
                 residual_alpha=getattr(args, 'astf_residual_alpha', 0.8),
             )
+
+        if self.use_two_stage_denoise_complement:
+            self.two_stage_denoise_complement = TwoStageDenoiseComplementModule(
+                embed_dim=self.d_l,
+                num_heads=getattr(args, 'tdc_num_heads', self.num_heads),
+                hidden_dim=getattr(args, 'tdc_hidden_dim', self.d_l),
+                dropout=getattr(args, 'tdc_dropout', 0.1),
+                denoise_alpha=getattr(args, 'tdc_denoise_alpha', 0.5),
+                complement_alpha=getattr(args, 'tdc_complement_alpha', 0.5),
+            )
         
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
@@ -862,6 +1057,23 @@ class DLF(nn.Module):
         c_l = c_l.permute(1, 2, 0)
         c_v = c_v.permute(1, 2, 0)
         c_a = c_a.permute(1, 2, 0)
+        tdc_quality = None
+        tdc_gates = None
+        tdc_attentions = None
+
+        if self.use_two_stage_denoise_complement:
+            (
+                s_l,
+                s_v,
+                s_a,
+                c_l,
+                c_v,
+                c_a,
+                tdc_quality,
+                tdc_gates,
+                tdc_attentions,
+            ) = self.two_stage_denoise_complement(s_l, s_v, s_a, c_l, c_v, c_a)
+
         c_list = [c_l, c_v, c_a]
 
 
@@ -1149,4 +1361,8 @@ class DLF(nn.Module):
             res['astf_gate'] = astf_gate
             res['astf_token_attention'] = astf_token_attention
             res['astf_text_attention'] = astf_text_attention
+        if tdc_quality is not None:
+            res['tdc_quality'] = tdc_quality
+            res['tdc_gates'] = tdc_gates
+            res['tdc_attentions'] = tdc_attentions
         return res

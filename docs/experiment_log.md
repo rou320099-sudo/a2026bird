@@ -941,3 +941,61 @@ Select-String ".\log\fast\F7-affective-token-fast\DLF-mosei.log" -Pattern "F7 af
 ```
 
 Decision rule: compare against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`, not only F0. Promote F7 only if it improves at least two of Acc_7, Acc_5, Corr, and MAE while keeping Acc_2/F1 close to F5b. If it is flat or worse, do not tune token count/dropout first; move to the more aggressive two-stage denoise/complement route.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F5b-dominant-routing-fast | 44.37 | 44.90 | 81.23 | 81.19 | 62.46 | 66.45 | 66.45 | Best fast candidate |
+| F7-affective-token-fast | 43.87 | 44.28 | 79.97 | 80.04 | 61.42 | 67.45 | 67.44 | Reject |
+
+Conclusion: F7 was active (`use_affective_semantic_token_fusion=True`) but did not beat F5b fast. It also lowered Acc_2/F1, which suggests that a final-fusion semantic token layer is too late in the DLF pipeline and is partly absorbed by the strong text-centered backbone. Do not continue F7 tuning as the next step.
+
+## F8 - Two-Stage Denoise-Complement Integration
+
+### Idea
+
+F8 moves the intervention point earlier. Instead of adding another final fusion head, it edits the encoded sequence features immediately after `encoder_s` and `encoder_c`, before reconstruction, shared/specific alignment, low-level heads, LFA cross-modal attention, high-level heads, and final fusion.
+
+The module follows the TMDC/SMCIR-style idea: first diagnose sample-level modality quality and denoise each sequence, then use text-guided context to complement audio and vision. This makes the module hard to bypass because the refined sequences become inputs to the rest of the DLF flow.
+
+### Switches
+
+- `use_two_stage_denoise_complement = True`
+- `tdc_num_heads = 5`
+- `tdc_hidden_dim = 50`
+- `tdc_dropout = 0.1`
+- `tdc_denoise_alpha = 0.5`
+- `tdc_complement_alpha = 0.5`
+
+F8 keeps:
+
+- `use_cg_mi_fusion = True`
+- `use_mi_constraint = False`
+- `use_token_alignment = True`
+
+F8 disables:
+
+- `use_causal_gate_fusion = False`
+- `use_dynamic_quality_fusion = False`
+- `use_dynamic_dominant_routing_fusion = False`
+- `use_dynamic_modality_graph_fusion = False`
+- `use_affective_semantic_token_fusion = False`
+- `use_text_audio_homogeneity_loss = False`
+- `use_text_vision_complement_gate = False`
+
+### Fast screening command
+
+```powershell
+conda run -n DLF python train_f8_denoise_complement_fast.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\fast\F8-denoise-complement-fast\normal\mosei.csv"
+Select-String ".\log\fast\F8-denoise-complement-fast\DLF-mosei.log" -Pattern "F8 two-stage denoise-complement|BEST-RELOAD|use_two_stage_denoise_complement"
+```
+
+Decision rule: compare against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`. F8 should be promoted only if it improves at least two of Acc_7, Acc_5, Corr, and MAE without a large Acc_2/F1 drop. If it fails, the next route should change the optimization target, not only the module structure.

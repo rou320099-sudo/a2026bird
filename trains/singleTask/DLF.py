@@ -157,7 +157,7 @@ class DLF():
             "use_token_alignment=%s, use_causal_gate_fusion=%s, "
             "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s, "
             "use_dynamic_dominant_routing_fusion=%s, use_dynamic_modality_graph_fusion=%s, "
-            "use_affective_semantic_token_fusion=%s",
+            "use_affective_semantic_token_fusion=%s, use_two_stage_denoise_complement=%s",
             getattr(model, 'use_cg_mi_fusion', None),
             getattr(model, 'use_mi_constraint', None),
             getattr(model, 'use_token_alignment', None),
@@ -167,6 +167,7 @@ class DLF():
             getattr(model, 'use_dynamic_dominant_routing_fusion', None),
             getattr(model, 'use_dynamic_modality_graph_fusion', None),
             getattr(model, 'use_affective_semantic_token_fusion', None),
+            getattr(model, 'use_two_stage_denoise_complement', None),
         )
 
     def _pool_sequence(self, feature):
@@ -358,6 +359,16 @@ class DLF():
             getattr(self.args, 'astf_hidden_dim', 50),
             getattr(self.args, 'astf_dropout', 0.1),
             getattr(self.args, 'astf_residual_alpha', 0.8),
+        )
+        logger.info(
+            "F8 two-stage denoise-complement: enabled=%s, heads=%s, hidden=%s, "
+            "dropout=%s, denoise_alpha=%s, complement_alpha=%s",
+            getattr(self.args, 'use_two_stage_denoise_complement', False),
+            getattr(self.args, 'tdc_num_heads', 5),
+            getattr(self.args, 'tdc_hidden_dim', 50),
+            getattr(self.args, 'tdc_dropout', 0.1),
+            getattr(self.args, 'tdc_denoise_alpha', 0.5),
+            getattr(self.args, 'tdc_complement_alpha', 0.5),
         )
         
         while True:
