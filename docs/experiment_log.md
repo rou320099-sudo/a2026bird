@@ -1086,3 +1086,28 @@ Select-String ".\log\fast\F10-core-lfa-fast\DLF-mosei.log" -Pattern "F10 core LF
 ```
 
 Decision rule: compare against F5b fast `44.37 / 44.90 / 81.23 / 81.19 / 62.46 / 66.45`. F10 is worth keeping if it improves at least two of Acc_7, Acc_5, Corr, and MAE, or if it clearly beats F0 while preserving Acc_2/F1 and offers a stronger architecture story. If F10 is weak, the next architecture route should replace or augment the shared/specific disentanglement encoders rather than LFA.
+
+### Fast screening result
+
+| Group | Acc_7 | Acc_5 | Acc_2 | F1 | Corr | MAE | Loss | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| F0-r4-fast-baseline | 42.82 | 43.29 | 80.90 | 80.56 | 62.35 | 67.39 | 67.43 | Reference |
+| F5b-dominant-routing-fast | 44.37 | 44.90 | 81.23 | 81.19 | 62.46 | 66.45 | 66.45 | Best structural fast candidate |
+| F10-core-lfa-fast | 42.99 | 43.38 | 81.40 | 81.26 | 63.22 | 66.65 | 66.63 | Keep as core-architecture candidate |
+
+Conclusion: F10 was active (`use_core_lfa_upgrade=True`) and directly replaced the original LFA path. It does not beat F5b on Acc_7, Acc_5, MAE, or Loss, but it improves Acc_2, F1, and Corr over F5b fast while also beating F0 on every metric except Acc_5 by only a small margin. Keep F10 as a meaningful core replacement candidate and run one full MOSEI experiment to check whether the binary-stability and Corr gains survive normal training.
+
+### Formal training command
+
+```powershell
+conda run -n DLF python train_f10_core_lfa_full.py
+```
+
+Read after training:
+
+```powershell
+Get-Content ".\result\innovation\F10-core-lfa-full\normal\mosei.csv"
+Select-String ".\log\innovation\F10-core-lfa-full\DLF-mosei.log" -Pattern "F10 core LFA upgrade|BEST-RELOAD|use_core_lfa_upgrade"
+```
+
+Full-run decision rule: compare against B1 full `53.60 / 55.18 / 85.88 / 85.76 / 76.23 / 53.67` and F5b full seed1111 `54.02 / 55.42 / 85.97 / 85.95 / 76.63 / 53.34`. Promote F10 only if the full run keeps the Acc_2/F1/Corr advantage without sacrificing Acc_7/Acc_5 too much. If it only improves Corr but loses classification, keep it as an architecture ablation rather than the main method.
