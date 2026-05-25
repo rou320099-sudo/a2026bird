@@ -145,126 +145,14 @@ class DLF():
             'specific': getattr(self.args, 'loss_s_sr_weight', 0.1),
             'sim': getattr(self.args, 'loss_sim_weight', 0.02),
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
-            'sdc': getattr(self.args, 'loss_sdc_weight', 0.02),
-            'sia': getattr(self.args, 'loss_sia_weight', 0.05),
-            'dqf': getattr(self.args, 'loss_quality_uncertainty_weight', 0.02),
-            'ta_homo': getattr(self.args, 'loss_ta_homogeneity_weight', 0.03),
         }
 
     def _log_model_switches(self, model):
         logger.info(
-            "模块开关: use_cg_mi_fusion=%s, use_mi_constraint=%s, "
-            "use_token_alignment=%s, use_causal_gate_fusion=%s, "
-            "use_dynamic_quality_fusion=%s, use_text_vision_complement_gate=%s, "
-            "use_dynamic_dominant_routing_fusion=%s, use_dynamic_modality_graph_fusion=%s, "
-            "use_affective_semantic_token_fusion=%s, use_two_stage_denoise_complement=%s, "
-            "use_core_lfa_upgrade=%s",
-            getattr(model, 'use_cg_mi_fusion', None),
-            getattr(model, 'use_mi_constraint', None),
+            "F10 clean mainline switches: use_token_alignment=%s, use_core_lfa_upgrade=%s",
             getattr(model, 'use_token_alignment', None),
-            getattr(model, 'use_causal_gate_fusion', None),
-            getattr(model, 'use_dynamic_quality_fusion', None),
-            getattr(model, 'use_text_vision_complement_gate', None),
-            getattr(model, 'use_dynamic_dominant_routing_fusion', None),
-            getattr(model, 'use_dynamic_modality_graph_fusion', None),
-            getattr(model, 'use_affective_semantic_token_fusion', None),
-            getattr(model, 'use_two_stage_denoise_complement', None),
             getattr(model, 'use_core_lfa_upgrade', None),
         )
-
-    def _pool_sequence(self, feature):
-        if feature.dim() == 3:
-            return feature.mean(dim=0)
-        return feature
-
-    def _pair_infonce_loss(self, left, right, temperature):
-        left = F.normalize(left, dim=1)
-        right = F.normalize(right, dim=1)
-        logits = torch.matmul(left, right.t()) / temperature
-        labels = torch.arange(left.size(0), device=left.device)
-        return 0.5 * (
-            F.cross_entropy(logits, labels) +
-            F.cross_entropy(logits.t(), labels)
-        )
-
-    def _decorrelation_loss(self, specific, common):
-        specific = self._pool_sequence(specific)
-        common = self._pool_sequence(common)
-        specific = F.normalize(specific - specific.mean(dim=0, keepdim=True), dim=1)
-        common = F.normalize(common - common.mean(dim=0, keepdim=True), dim=1)
-        corr = torch.matmul(specific.t(), common) / max(1, specific.size(0))
-        return corr.pow(2).mean()
-
-    def _stable_disentangle_loss(self, output):
-        temperature = getattr(self.args, 'sdc_temperature', 0.2)
-        shared_weight = getattr(self.args, 'sdc_shared_weight', 1.0)
-        specific_weight = getattr(self.args, 'sdc_specific_weight', 0.5)
-
-        shared_loss = (
-            self._pair_infonce_loss(output['c_l_sim'], output['c_v_sim'], temperature) +
-            self._pair_infonce_loss(output['c_l_sim'], output['c_a_sim'], temperature) +
-            self._pair_infonce_loss(output['c_v_sim'], output['c_a_sim'], temperature)
-        ) / 3.0
-        specific_loss = (
-            self._decorrelation_loss(output['s_l'], output['c_l']) +
-            self._decorrelation_loss(output['s_v'], output['c_v']) +
-            self._decorrelation_loss(output['s_a'], output['c_a'])
-        ) / 3.0
-        return shared_weight * shared_loss + specific_weight * specific_loss
-
-    def _sentiment_intensity_loss(self, pred, target):
-        label_scale = getattr(self.args, 'sia_label_scale', 3.0)
-        intensity_alpha = getattr(self.args, 'sia_intensity_alpha', 0.5)
-        polarity_weight = getattr(self.args, 'sia_polarity_weight', 0.5)
-        polarity_margin = getattr(self.args, 'sia_polarity_margin', 0.1)
-        polarity_threshold = getattr(self.args, 'sia_polarity_threshold', 0.1)
-
-        intensity = torch.clamp(target.abs() / label_scale, min=0.0, max=1.0)
-        weighted_mae = ((1.0 + intensity_alpha * intensity) * torch.abs(pred - target)).mean()
-
-        polarity_mask = (target.abs() > polarity_threshold).float()
-        polarity_sign = torch.sign(target)
-        polarity_penalty = F.relu(polarity_margin - pred * polarity_sign) * polarity_mask
-        polarity_loss = polarity_penalty.sum() / polarity_mask.sum().clamp_min(1.0)
-
-        return weighted_mae + polarity_weight * polarity_loss
-
-    def _quality_uncertainty_loss(self, output, labels):
-        if 'quality_weights' not in output:
-            return output['output_logit'].new_tensor(0.0)
-
-        temperature = getattr(self.args, 'quality_uncertainty_temperature', 0.5)
-        logits = torch.cat(
-            [
-                output['logits_l_hetero'],
-                output['logits_v_hetero'],
-                output['logits_a_hetero'],
-                output['logits_c'],
-            ],
-            dim=-1,
-        )
-        with torch.no_grad():
-            errors = torch.abs(logits - labels)
-            target_weights = F.softmax(-errors / max(temperature, 1e-6), dim=-1)
-
-        quality_weights = output['quality_weights'].clamp_min(1e-8)
-        return F.kl_div(torch.log(quality_weights), target_weights, reduction='batchmean')
-
-    def _text_audio_homogeneity_loss(self, output):
-        temperature = getattr(self.args, 'ta_homogeneity_temperature', 0.2)
-        cosine_loss = 1.0 - F.cosine_similarity(
-            output['c_l_sim'],
-            output['c_a_sim'],
-            dim=-1,
-        ).mean()
-        contrastive_loss = self._pair_infonce_loss(
-            output['c_l_sim'],
-            output['c_a_sim'],
-            temperature,
-        )
-        contrastive_weight = getattr(self.args, 'ta_homogeneity_contrastive_weight', 0.5)
-        return cosine_loss + contrastive_weight * contrastive_loss
-
     def do_train(self, model, dataloader, return_epoch_results=False):
 
         # 0: DLF model
@@ -303,74 +191,6 @@ class DLF():
             loss_weights['specific'],
             loss_weights['sim'],
             loss_weights['orth'],
-        )
-        logger.info(
-            "Stable disentangle: enabled=%s, weight=%s, shared=%s, specific=%s, temperature=%s",
-            getattr(self.args, 'use_stable_disentangle_loss', False),
-            loss_weights['sdc'],
-            getattr(self.args, 'sdc_shared_weight', 1.0),
-            getattr(self.args, 'sdc_specific_weight', 0.5),
-            getattr(self.args, 'sdc_temperature', 0.2),
-        )
-        logger.info(
-            "Sentiment intensity: enabled=%s, weight=%s, alpha=%s, polarity_weight=%s, margin=%s",
-            getattr(self.args, 'use_sentiment_intensity_loss', False),
-            loss_weights['sia'],
-            getattr(self.args, 'sia_intensity_alpha', 0.5),
-            getattr(self.args, 'sia_polarity_weight', 0.5),
-            getattr(self.args, 'sia_polarity_margin', 0.1),
-        )
-        logger.info(
-            "Dynamic quality fusion: enabled=%s, dropout=%s, dropout_prob=%s, "
-            "residual_alpha=%s, quality_loss=%s, quality_loss_weight=%s",
-            getattr(self.args, 'use_dynamic_quality_fusion', False),
-            getattr(self.args, 'dqf_modality_dropout', False),
-            getattr(self.args, 'dqf_modality_dropout_prob', 0.0),
-            getattr(self.args, 'dqf_residual_alpha', 1.0),
-            getattr(self.args, 'use_quality_uncertainty_loss', False),
-            loss_weights['dqf'],
-        )
-        logger.info(
-            "F4 pair-aware: ta_homogeneity=%s, ta_weight=%s, tv_complement=%s, tv_alpha=%s",
-            getattr(self.args, 'use_text_audio_homogeneity_loss', False),
-            loss_weights['ta_homo'],
-            getattr(self.args, 'use_text_vision_complement_gate', False),
-            getattr(self.args, 'tv_complement_alpha', 0.2),
-        )
-        logger.info(
-            "F5 dominant routing: enabled=%s, temperature=%s, text_prior=%s, dropout=%s",
-            getattr(self.args, 'use_dynamic_dominant_routing_fusion', False),
-            getattr(self.args, 'ddrf_temperature', 0.7),
-            getattr(self.args, 'ddrf_text_prior', 0.0),
-            getattr(self.args, 'ddrf_dropout', 0.1),
-        )
-        logger.info(
-            "F6 modality graph: enabled=%s, layers=%s, hidden=%s, dropout=%s, disagreement_scale=%s",
-            getattr(self.args, 'use_dynamic_modality_graph_fusion', False),
-            getattr(self.args, 'dmgf_num_layers', 2),
-            getattr(self.args, 'dmgf_hidden_dim', 50),
-            getattr(self.args, 'dmgf_dropout', 0.1),
-            getattr(self.args, 'dmgf_disagreement_scale', 0.3),
-        )
-        logger.info(
-            "F7 affective semantic token: enabled=%s, tokens=%s, heads=%s, hidden=%s, "
-            "dropout=%s, residual_alpha=%s",
-            getattr(self.args, 'use_affective_semantic_token_fusion', False),
-            getattr(self.args, 'astf_num_tokens', 4),
-            getattr(self.args, 'astf_num_heads', 5),
-            getattr(self.args, 'astf_hidden_dim', 50),
-            getattr(self.args, 'astf_dropout', 0.1),
-            getattr(self.args, 'astf_residual_alpha', 0.8),
-        )
-        logger.info(
-            "F8 two-stage denoise-complement: enabled=%s, heads=%s, hidden=%s, "
-            "dropout=%s, denoise_alpha=%s, complement_alpha=%s",
-            getattr(self.args, 'use_two_stage_denoise_complement', False),
-            getattr(self.args, 'tdc_num_heads', 5),
-            getattr(self.args, 'tdc_hidden_dim', 50),
-            getattr(self.args, 'tdc_dropout', 0.1),
-            getattr(self.args, 'tdc_denoise_alpha', 0.5),
-            getattr(self.args, 'tdc_complement_alpha', 0.5),
         )
         logger.info(
             "F10 core LFA upgrade: enabled=%s, heads=%s, hidden=%s, dropout=%s, "
@@ -460,36 +280,12 @@ class DLF():
 
                     # overall loss L_DLF
                     # 第一轮回退: loss_sim 保持轻量，避免压制主任务回归。
-                    loss_sdc = (
-                        self._stable_disentangle_loss(output)
-                        if getattr(self.args, 'use_stable_disentangle_loss', False)
-                        else output['output_logit'].new_tensor(0.0)
-                    )
-                    loss_sia = (
-                        self._sentiment_intensity_loss(output['output_logit'], labels)
-                        if getattr(self.args, 'use_sentiment_intensity_loss', False)
-                        else output['output_logit'].new_tensor(0.0)
-                    )
-                    loss_dqf = (
-                        self._quality_uncertainty_loss(output, labels)
-                        if getattr(self.args, 'use_quality_uncertainty_loss', False)
-                        else output['output_logit'].new_tensor(0.0)
-                    )
-                    loss_ta_homo = (
-                        self._text_audio_homogeneity_loss(output)
-                        if getattr(self.args, 'use_text_audio_homogeneity_loss', False)
-                        else output['output_logit'].new_tensor(0.0)
-                    )
                     combined_loss = (
                         loss_task
                         + loss_weights['recon'] * loss_recon
                         + loss_weights['specific'] * loss_s_sr
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
-                        + loss_weights['sdc'] * loss_sdc
-                        + loss_weights['sia'] * loss_sia
-                        + loss_weights['dqf'] * loss_dqf
-                        + loss_weights['ta_homo'] * loss_ta_homo
                     )
                 
                     combined_loss.backward()
