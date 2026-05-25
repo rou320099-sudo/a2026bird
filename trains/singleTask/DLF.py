@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import optim
-from torch.optim.lr_scheduler import LambdaLR
+from torch.optim.lr_scheduler import LambdaLR, ReduceLROnPlateau
 from tqdm import tqdm
 from utils import MetricsTop, dict_to_str
 from .HingeLoss import HingeLoss
@@ -44,14 +44,21 @@ class DLF():
     def __init__(self, args):
         self.args = args
         # Label Smoothing: MOSI(小数据集)用0.1，MOSEI(大数据集)用0.05
-        label_smoothing = 0.1 if args.dataset_name == 'mosi' else 0.05
-        self.criterion = LabelSmoothingL1Loss(smoothing=label_smoothing)           
+        if getattr(args, 'use_original_dlf_training', False):
+            self.criterion = nn.L1Loss()
+        else:
+            label_smoothing = 0.1 if args.dataset_name == 'mosi' else 0.05
+            self.criterion = LabelSmoothingL1Loss(smoothing=label_smoothing)
         self.cosine = nn.CosineEmbeddingLoss()
         self.metrics = MetricsTop(args.train_mode).getMetics(args.dataset_name)
         self.MSE = MSE()
         self.sim_loss = HingeLoss()
 
     def _build_optimizer(self, model):
+        if getattr(self.args, 'use_original_dlf_training', False):
+            logger.info("Optimizer: original DLF Adam, lr=%s", self.args.learning_rate)
+            return optim.Adam(model.parameters(), lr=self.args.learning_rate)
+
         """构建差分学习率优化器：BERT低学习率+部分冻结，其余正常学习率"""
         # BERT差分学习率
         bert_lr = getattr(self.args, 'bert_learning_rate', 2e-5)
@@ -114,6 +121,20 @@ class DLF():
                 param.data.copy_(orig_state[name])
 
     def _build_scheduler(self, optimizer, dataloader, warmup_epochs=3, total_epochs=50):
+        if getattr(self.args, 'use_original_dlf_training', False):
+            scheduler = ReduceLROnPlateau(
+                optimizer,
+                mode='min',
+                factor=0.5,
+                patience=self.args.patience,
+                verbose=True,
+            )
+            logger.info(
+                "Scheduler: original DLF ReduceLROnPlateau, factor=0.5, patience=%s",
+                self.args.patience,
+            )
+            return scheduler
+
         """构建Warmup+CosineDecay调度器，替代ReduceLROnPlateau
         
         优势：
@@ -140,12 +161,24 @@ class DLF():
         return scheduler
 
     def _loss_weights(self):
+        original_dlf = getattr(self.args, 'use_original_dlf_training', False)
         return {
-            'recon': getattr(self.args, 'loss_recon_weight', 0.2),
+            'recon': getattr(self.args, 'loss_recon_weight', 0.1 if original_dlf else 0.2),
             'specific': getattr(self.args, 'loss_s_sr_weight', 0.1),
-            'sim': getattr(self.args, 'loss_sim_weight', 0.02),
+            'sim': getattr(self.args, 'loss_sim_weight', 0.01 if original_dlf else 0.02),
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
             'conflict': getattr(self.args, 'loss_conflict_weight', 0.01),
+            'reliability': getattr(self.args, 'loss_reliability_weight', 0.02),
+        }
+
+    def _task_loss_weights(self):
+        original_dlf = getattr(self.args, 'use_original_dlf_training', False)
+        return {
+            'all': getattr(self.args, 'loss_task_all_weight', 1.0),
+            'c': getattr(self.args, 'loss_task_c_weight', 1.0),
+            'l': getattr(self.args, 'loss_task_l_hetero_weight', 3.0 if original_dlf else 1.0),
+            'v': getattr(self.args, 'loss_task_v_hetero_weight', 1.0),
+            'a': getattr(self.args, 'loss_task_a_hetero_weight', 1.0),
         }
 
     def _log_model_switches(self, model):
@@ -186,13 +219,32 @@ class DLF():
         ema_decay = 0.999
         ema_state = {name: param.data.clone() for name, param in model[0].named_parameters() if param.requires_grad}
         loss_weights = self._loss_weights()
+        task_loss_weights = self._task_loss_weights()
         self._log_model_switches(model[0])
+        logger.info(
+            "Training strategy: use_original_dlf_training=%s, criterion=%s",
+            getattr(self.args, 'use_original_dlf_training', False),
+            self.criterion.__class__.__name__,
+        )
         logger.info(
             "损失权重: recon=%s, specific=%s, sim=%s, orth=%s",
             loss_weights['recon'],
             loss_weights['specific'],
             loss_weights['sim'],
             loss_weights['orth'],
+        )
+        logger.info(
+            "Evidence conflict weights: conflict=%s, reliability=%s",
+            loss_weights['conflict'],
+            loss_weights['reliability'],
+        )
+        logger.info(
+            "Task loss weights: all=%s, c=%s, l_hetero=%s, v_hetero=%s, a_hetero=%s",
+            task_loss_weights['all'],
+            task_loss_weights['c'],
+            task_loss_weights['l'],
+            task_loss_weights['v'],
+            task_loss_weights['a'],
         )
         logger.info(
             "F10 core LFA upgrade: enabled=%s, heads=%s, hidden=%s, dropout=%s, "
@@ -242,7 +294,13 @@ class DLF():
                     loss_task_c = self.criterion(output['logits_c'], labels)
                     
                     # total MSA loss L_msa (重平衡：语言权重3x→1x)
-                    loss_task = 1* (1 * loss_task_all + 1*loss_task_c  + 1 * loss_task_l_hetero + 1*loss_task_v_hetero + 1*loss_task_a_hetero)
+                    loss_task = (
+                        task_loss_weights['all'] * loss_task_all
+                        + task_loss_weights['c'] * loss_task_c
+                        + task_loss_weights['l'] * loss_task_l_hetero
+                        + task_loss_weights['v'] * loss_task_v_hetero
+                        + task_loss_weights['a'] * loss_task_a_hetero
+                    )
                     
                     # reconstruction loss L_r
                     loss_recon_l = self.MSE(output['recon_l'], output['origin_l'])
@@ -283,12 +341,18 @@ class DLF():
                     loss_sim = self.sim_loss(ids, feats)
 
                     loss_conflict = torch.tensor(0.0, device=self.args.device)
+                    loss_reliability = torch.tensor(0.0, device=self.args.device)
                     conflict_stats = output.get('conflict_stats', None)
                     if conflict_stats is not None:
                         loss_conflict = (
                             F.mse_loss(conflict_stats['conflict_la'], conflict_stats['conflict_target_la'])
                             + F.mse_loss(conflict_stats['conflict_lv'], conflict_stats['conflict_target_lv'])
                             + F.mse_loss(conflict_stats['conflict_av'], conflict_stats['conflict_target_av'])
+                        )
+                        loss_reliability = F.kl_div(
+                            torch.log(conflict_stats['evidence_weights'] + 1e-8),
+                            conflict_stats['reliability_target'],
+                            reduction='batchmean',
                         )
                         with torch.no_grad():
                             for key in [
@@ -301,6 +365,14 @@ class DLF():
                                 'feature_drift_l',
                                 'feature_drift_v',
                                 'feature_drift_a',
+                                'evidence_weight_l',
+                                'evidence_weight_v',
+                                'evidence_weight_a',
+                                'reliability_target_l',
+                                'reliability_target_v',
+                                'reliability_target_a',
+                                'evidence_entropy',
+                                'evidence_drift',
                             ]:
                                 values = conflict_stats[key].detach()
                                 mean_key = f'{key}_mean'
@@ -317,6 +389,10 @@ class DLF():
                                 conflict_metric_sums.get('conflict_loss', 0.0)
                                 + loss_conflict.detach().item()
                             )
+                            conflict_metric_sums['reliability_loss'] = (
+                                conflict_metric_sums.get('reliability_loss', 0.0)
+                                + loss_reliability.detach().item()
+                            )
                             conflict_metric_count += 1
 
                     # overall loss L_DLF
@@ -328,6 +404,7 @@ class DLF():
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
                         + loss_weights['conflict'] * loss_conflict
+                        + loss_weights['reliability'] * loss_reliability
                     )
                 
                     combined_loss.backward()
@@ -371,7 +448,10 @@ class DLF():
             val_results = self.do_test(model[0], dataloader['valid'], mode="VAL")
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")
             cur_valid = val_results[self.args.KeyEval]
-            scheduler.step()  # Warmup+CosineDecay: 基于epoch调整，不需要传val_loss
+            if getattr(self.args, 'use_original_dlf_training', False):
+                scheduler.step(val_results["Loss"])
+            else:
+                scheduler.step()  # Warmup+CosineDecay: epoch-based schedule.
             # save each epoch model
             os.makedirs(self.args['model_save_dir'], exist_ok=True)
             ckpt_path = os.path.join(self.args['model_save_dir'], f"{self.args.dataset_name}_{epochs}.pth")

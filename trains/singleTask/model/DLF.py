@@ -213,11 +213,15 @@ class EvidenceConflictModule(nn.Module):
         dropout=0.1,
         delta_scale=0.2,
         gate_scale=0.5,
+        language_prior=0.2,
+        reliability_temperature=1.0,
     ):
         super().__init__()
         hidden_dim = hidden_dim or embed_dim
         self.delta_scale = delta_scale
         self.gate_scale = gate_scale
+        self.language_prior = language_prior
+        self.reliability_temperature = reliability_temperature
 
         pair_dim = embed_dim * 4 + 1
         mod_dim = embed_dim + 4
@@ -254,16 +258,28 @@ class EvidenceConflictModule(nn.Module):
                 for _ in range(3)
             ]
         )
+        self.route_mlp = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(mod_dim),
+                    nn.Linear(mod_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, 1),
+                )
+                for _ in range(3)
+            ]
+        )
         self.summary_mlp = nn.Sequential(
-            nn.LayerNorm(9),
-            nn.Linear(9, summary_dim),
+            nn.LayerNorm(15),
+            nn.Linear(15, summary_dim),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(summary_dim, summary_dim),
             nn.LayerNorm(summary_dim),
         )
 
-        for mlp in list(self.reliability_mlp) + list(self.delta_mlp):
+        for mlp in list(self.reliability_mlp) + list(self.delta_mlp) + list(self.route_mlp):
             last_linear = mlp[-1]
             nn.init.zeros_(last_linear.weight)
             nn.init.zeros_(last_linear.bias)
@@ -284,6 +300,18 @@ class EvidenceConflictModule(nn.Module):
         adjusted = feature * reliability + delta
         drift = torch.norm(adjusted - feature, dim=1) / (torch.norm(feature, dim=1) + 1e-8)
         return adjusted, reliability, drift
+
+    def _route_evidence(self, l_feature, v_feature, a_feature):
+        scores = torch.cat(
+            [
+                self.route_mlp[0](l_feature),
+                self.route_mlp[1](v_feature),
+                self.route_mlp[2](a_feature),
+            ],
+            dim=-1,
+        )
+        language_bias = scores.new_tensor([self.language_prior, 0.0, 0.0]).view(1, 3)
+        return F.softmax(scores + language_bias, dim=-1)
 
     def forward(self, h_l, h_v, h_a, logit_l, logit_v, logit_a, logit_c):
         diff_la = torch.abs(logit_l - logit_a)
@@ -306,6 +334,26 @@ class EvidenceConflictModule(nn.Module):
         normalized_diff_lv = torch.clamp(diff_lv / 3.0, 0.0, 1.0)
         normalized_diff_av = torch.clamp(diff_av / 3.0, 0.0, 1.0)
 
+        evidence_weights = self._route_evidence(l_feature, v_feature, a_feature)
+        evidence_h = (
+            evidence_weights[:, 0:1] * adjusted_l
+            + evidence_weights[:, 1:2] * adjusted_v
+            + evidence_weights[:, 2:3] * adjusted_a
+        )
+        mean_h = (adjusted_l + adjusted_v + adjusted_a) / 3.0
+        evidence_drift = torch.norm(evidence_h - mean_h, dim=1) / (torch.norm(mean_h, dim=1) + 1e-8)
+
+        target_logits = -torch.cat(
+            [
+                torch.abs(logit_l - logit_c),
+                torch.abs(logit_v - logit_c),
+                torch.abs(logit_a - logit_c),
+            ],
+            dim=-1,
+        ) / max(self.reliability_temperature, 1e-6)
+        reliability_target = F.softmax(target_logits, dim=-1).detach()
+        evidence_entropy = -(evidence_weights * torch.log(evidence_weights + 1e-8)).sum(dim=-1)
+
         summary_input = torch.cat(
             [
                 conflict_la,
@@ -317,6 +365,12 @@ class EvidenceConflictModule(nn.Module):
                 normalized_diff_la,
                 normalized_diff_lv,
                 normalized_diff_av,
+                evidence_weights[:, 0:1],
+                evidence_weights[:, 1:2],
+                evidence_weights[:, 2:3],
+                reliability_target[:, 0:1],
+                reliability_target[:, 1:2],
+                reliability_target[:, 2:3],
             ],
             dim=-1,
         )
@@ -335,8 +389,18 @@ class EvidenceConflictModule(nn.Module):
             'feature_drift_l': drift_l,
             'feature_drift_v': drift_v,
             'feature_drift_a': drift_a,
+            'evidence_weight_l': evidence_weights[:, 0:1],
+            'evidence_weight_v': evidence_weights[:, 1:2],
+            'evidence_weight_a': evidence_weights[:, 2:3],
+            'reliability_target_l': reliability_target[:, 0:1],
+            'reliability_target_v': reliability_target[:, 1:2],
+            'reliability_target_a': reliability_target[:, 2:3],
+            'evidence_weights': evidence_weights,
+            'reliability_target': reliability_target,
+            'evidence_entropy': evidence_entropy,
+            'evidence_drift': evidence_drift,
         }
-        return adjusted_l, adjusted_v, adjusted_a, conflict_summary, stats
+        return adjusted_l, adjusted_v, adjusted_a, evidence_h, conflict_summary, stats
 
 
 class DLF(nn.Module):
@@ -376,7 +440,7 @@ class DLF(nn.Module):
         self.conflict_summary_dim = getattr(args, 'conflict_summary_dim', self.d_l)
         combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3
         if self.use_evidence_conflict:
-            combined_dim += self.conflict_summary_dim
+            combined_dim += self.d_l + self.conflict_summary_dim
 
         output_dim = 1
 
@@ -483,6 +547,8 @@ class DLF(nn.Module):
                 dropout=getattr(args, 'conflict_dropout', 0.1),
                 delta_scale=getattr(args, 'conflict_delta_scale', 0.2),
                 gate_scale=getattr(args, 'conflict_gate_scale', 0.5),
+                language_prior=getattr(args, 'conflict_language_prior', 0.2),
+                reliability_temperature=getattr(args, 'conflict_reliability_temperature', 1.0),
             )
         
     def get_network(self, self_type='l', layers=-1):
@@ -689,6 +755,7 @@ class DLF(nn.Module):
                 last_h_l,
                 last_h_v,
                 last_h_a,
+                evidence_h,
                 conflict_summary,
                 conflict_stats,
             ) = self.evidence_conflict(
@@ -700,7 +767,7 @@ class DLF(nn.Module):
                 logits_a_high,
                 logits_c,
             )
-            last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion, conflict_summary], dim=1)
+            last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion, evidence_h, conflict_summary], dim=1)
         else:
             last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
         #prediction
