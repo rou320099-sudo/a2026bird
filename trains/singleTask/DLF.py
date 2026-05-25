@@ -145,13 +145,15 @@ class DLF():
             'specific': getattr(self.args, 'loss_s_sr_weight', 0.1),
             'sim': getattr(self.args, 'loss_sim_weight', 0.02),
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
+            'conflict': getattr(self.args, 'loss_conflict_weight', 0.01),
         }
 
     def _log_model_switches(self, model):
         logger.info(
-            "F10 clean mainline switches: use_token_alignment=%s, use_core_lfa_upgrade=%s",
+            "F11 switches: use_token_alignment=%s, use_core_lfa_upgrade=%s, use_evidence_conflict=%s",
             getattr(model, 'use_token_alignment', None),
             getattr(model, 'use_core_lfa_upgrade', None),
+            getattr(model, 'use_evidence_conflict', None),
         )
     def do_train(self, model, dataloader, return_epoch_results=False):
 
@@ -212,6 +214,8 @@ class DLF():
               
 
             train_loss = 0.0
+            conflict_metric_sums = {}
+            conflict_metric_count = 0
             left_epochs = self.args.update_epochs
             with tqdm(dataloader['train']) as td:
                 for batch_data in td:
@@ -278,6 +282,43 @@ class DLF():
                     ids = torch.cat(ids, dim=0)
                     loss_sim = self.sim_loss(ids, feats)
 
+                    loss_conflict = torch.tensor(0.0, device=self.args.device)
+                    conflict_stats = output.get('conflict_stats', None)
+                    if conflict_stats is not None:
+                        loss_conflict = (
+                            F.mse_loss(conflict_stats['conflict_la'], conflict_stats['conflict_target_la'])
+                            + F.mse_loss(conflict_stats['conflict_lv'], conflict_stats['conflict_target_lv'])
+                            + F.mse_loss(conflict_stats['conflict_av'], conflict_stats['conflict_target_av'])
+                        )
+                        with torch.no_grad():
+                            for key in [
+                                'conflict_la',
+                                'conflict_lv',
+                                'conflict_av',
+                                'reliability_l',
+                                'reliability_v',
+                                'reliability_a',
+                                'feature_drift_l',
+                                'feature_drift_v',
+                                'feature_drift_a',
+                            ]:
+                                values = conflict_stats[key].detach()
+                                mean_key = f'{key}_mean'
+                                std_key = f'{key}_std'
+                                conflict_metric_sums[mean_key] = (
+                                    conflict_metric_sums.get(mean_key, 0.0)
+                                    + values.mean().item()
+                                )
+                                conflict_metric_sums[std_key] = (
+                                    conflict_metric_sums.get(std_key, 0.0)
+                                    + values.std(unbiased=False).item()
+                                )
+                            conflict_metric_sums['conflict_loss'] = (
+                                conflict_metric_sums.get('conflict_loss', 0.0)
+                                + loss_conflict.detach().item()
+                            )
+                            conflict_metric_count += 1
+
                     # overall loss L_DLF
                     # 第一轮回退: loss_sim 保持轻量，避免压制主任务回归。
                     combined_loss = (
@@ -286,6 +327,7 @@ class DLF():
                         + loss_weights['specific'] * loss_s_sr
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
+                        + loss_weights['conflict'] * loss_conflict
                     )
                 
                     combined_loss.backward()
@@ -319,6 +361,12 @@ class DLF():
                 f">> total_loss: {round(train_loss, 4)} "
                 f"{dict_to_str(train_results)}"
             )
+            if conflict_metric_count:
+                averaged_conflict_metrics = {
+                    key: round(value / conflict_metric_count, 4)
+                    for key, value in conflict_metric_sums.items()
+                }
+                logger.info("Evidence conflict diagnostics: %s", dict_to_str(averaged_conflict_metrics))
             # validation
             val_results = self.do_test(model[0], dataloader['valid'], mode="VAL")
             test_results = self.do_test(model[0], dataloader['test'], mode="TEST")

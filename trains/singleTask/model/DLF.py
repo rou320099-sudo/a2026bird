@@ -202,6 +202,143 @@ class CoreLanguageGuidedInteractionModule(nn.Module):
         )
 
 
+class EvidenceConflictModule(nn.Module):
+    """Model sample-level evidence conflict before final multimodal fusion."""
+
+    def __init__(
+        self,
+        embed_dim,
+        summary_dim=50,
+        hidden_dim=None,
+        dropout=0.1,
+        delta_scale=0.2,
+        gate_scale=0.5,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.delta_scale = delta_scale
+        self.gate_scale = gate_scale
+
+        pair_dim = embed_dim * 4 + 1
+        mod_dim = embed_dim + 4
+
+        self.conflict_mlp = nn.Sequential(
+            nn.LayerNorm(pair_dim),
+            nn.Linear(pair_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+            nn.Sigmoid(),
+        )
+        self.reliability_mlp = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(mod_dim),
+                    nn.Linear(mod_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, 1),
+                )
+                for _ in range(3)
+            ]
+        )
+        self.delta_mlp = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(mod_dim),
+                    nn.Linear(mod_dim, hidden_dim * 2),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim * 2, embed_dim),
+                )
+                for _ in range(3)
+            ]
+        )
+        self.summary_mlp = nn.Sequential(
+            nn.LayerNorm(9),
+            nn.Linear(9, summary_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(summary_dim, summary_dim),
+            nn.LayerNorm(summary_dim),
+        )
+
+        for mlp in list(self.reliability_mlp) + list(self.delta_mlp):
+            last_linear = mlp[-1]
+            nn.init.zeros_(last_linear.weight)
+            nn.init.zeros_(last_linear.bias)
+
+    def _pair_feature(self, left, right, logit_diff):
+        return torch.cat([left, right, torch.abs(left - right), left * right, logit_diff], dim=-1)
+
+    def _modality_feature(self, feature, logit, shared_logit, conflict_left, conflict_right):
+        return torch.cat(
+            [feature, logit, torch.abs(logit - shared_logit), conflict_left, conflict_right],
+            dim=-1,
+        )
+
+    def _adjust_feature(self, feature, mod_feature, index):
+        gate_raw = self.reliability_mlp[index](mod_feature)
+        reliability = 1.0 + self.gate_scale * torch.tanh(gate_raw)
+        delta = self.delta_scale * torch.tanh(self.delta_mlp[index](mod_feature))
+        adjusted = feature * reliability + delta
+        drift = torch.norm(adjusted - feature, dim=1) / (torch.norm(feature, dim=1) + 1e-8)
+        return adjusted, reliability, drift
+
+    def forward(self, h_l, h_v, h_a, logit_l, logit_v, logit_a, logit_c):
+        diff_la = torch.abs(logit_l - logit_a)
+        diff_lv = torch.abs(logit_l - logit_v)
+        diff_av = torch.abs(logit_a - logit_v)
+
+        conflict_la = self.conflict_mlp(self._pair_feature(h_l, h_a, diff_la))
+        conflict_lv = self.conflict_mlp(self._pair_feature(h_l, h_v, diff_lv))
+        conflict_av = self.conflict_mlp(self._pair_feature(h_a, h_v, diff_av))
+
+        l_feature = self._modality_feature(h_l, logit_l, logit_c, conflict_la, conflict_lv)
+        v_feature = self._modality_feature(h_v, logit_v, logit_c, conflict_lv, conflict_av)
+        a_feature = self._modality_feature(h_a, logit_a, logit_c, conflict_la, conflict_av)
+
+        adjusted_l, reliability_l, drift_l = self._adjust_feature(h_l, l_feature, 0)
+        adjusted_v, reliability_v, drift_v = self._adjust_feature(h_v, v_feature, 1)
+        adjusted_a, reliability_a, drift_a = self._adjust_feature(h_a, a_feature, 2)
+
+        normalized_diff_la = torch.clamp(diff_la / 3.0, 0.0, 1.0)
+        normalized_diff_lv = torch.clamp(diff_lv / 3.0, 0.0, 1.0)
+        normalized_diff_av = torch.clamp(diff_av / 3.0, 0.0, 1.0)
+
+        summary_input = torch.cat(
+            [
+                conflict_la,
+                conflict_lv,
+                conflict_av,
+                reliability_l,
+                reliability_v,
+                reliability_a,
+                normalized_diff_la,
+                normalized_diff_lv,
+                normalized_diff_av,
+            ],
+            dim=-1,
+        )
+        conflict_summary = self.summary_mlp(summary_input)
+
+        stats = {
+            'conflict_la': conflict_la,
+            'conflict_lv': conflict_lv,
+            'conflict_av': conflict_av,
+            'conflict_target_la': normalized_diff_la.detach(),
+            'conflict_target_lv': normalized_diff_lv.detach(),
+            'conflict_target_av': normalized_diff_av.detach(),
+            'reliability_l': reliability_l,
+            'reliability_v': reliability_v,
+            'reliability_a': reliability_a,
+            'feature_drift_l': drift_l,
+            'feature_drift_v': drift_v,
+            'feature_drift_a': drift_a,
+        }
+        return adjusted_l, adjusted_v, adjusted_a, conflict_summary, stats
+
+
 class DLF(nn.Module):
     def __init__(self, args):
         super(DLF, self).__init__()
@@ -235,7 +372,11 @@ class DLF(nn.Module):
         self.attn_mask = args.attn_mask
         combined_dim_low = self.d_a
         combined_dim_high = self.d_a
+        self.use_evidence_conflict = getattr(args, 'use_evidence_conflict', False)
+        self.conflict_summary_dim = getattr(args, 'conflict_summary_dim', self.d_l)
         combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3
+        if self.use_evidence_conflict:
+            combined_dim += self.conflict_summary_dim
 
         output_dim = 1
 
@@ -333,6 +474,15 @@ class DLF(nn.Module):
                 dropout=getattr(args, 'clfa_dropout', 0.1),
                 text_alpha=getattr(args, 'clfa_text_alpha', 0.5),
                 nonverbal_alpha=getattr(args, 'clfa_nonverbal_alpha', 0.8),
+            )
+        if self.use_evidence_conflict:
+            self.evidence_conflict = EvidenceConflictModule(
+                embed_dim=self.d_l,
+                summary_dim=self.conflict_summary_dim,
+                hidden_dim=getattr(args, 'conflict_hidden_dim', self.d_l),
+                dropout=getattr(args, 'conflict_dropout', 0.1),
+                delta_scale=getattr(args, 'conflict_delta_scale', 0.2),
+                gate_scale=getattr(args, 'conflict_gate_scale', 0.5),
             )
         
     def get_network(self, self_type='l', layers=-1):
@@ -533,7 +683,26 @@ class DLF(nn.Module):
             s_v = s_v + 0.3 * aligned_v
             s_a = s_a + 0.3 * aligned_a
 
-        last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
+        conflict_stats = None
+        if self.use_evidence_conflict:
+            (
+                last_h_l,
+                last_h_v,
+                last_h_a,
+                conflict_summary,
+                conflict_stats,
+            ) = self.evidence_conflict(
+                last_h_l,
+                last_h_v,
+                last_h_a,
+                logits_l_high,
+                logits_v_high,
+                logits_a_high,
+                logits_c,
+            )
+            last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion, conflict_summary], dim=1)
+        else:
+            last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
         #prediction
         last_hs_proj = self.proj2(
             F.dropout(F.relu(self.proj1(last_hs), inplace=True), p=self.output_dropout, training=self.training))
@@ -570,4 +739,6 @@ class DLF(nn.Module):
         if core_lfa_gates is not None:
             res['core_lfa_gates'] = core_lfa_gates
             res['core_lfa_attentions'] = core_lfa_attentions
+        if conflict_stats is not None:
+            res['conflict_stats'] = conflict_stats
         return res
