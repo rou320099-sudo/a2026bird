@@ -169,7 +169,18 @@ class DLF():
             'orth': getattr(self.args, 'loss_orth_weight', 0.01),
             'conflict': getattr(self.args, 'loss_conflict_weight', 0.01),
             'reliability': getattr(self.args, 'loss_reliability_weight', 0.02),
+            'evidence': getattr(self.args, 'loss_evidence_weight', 0.1),
+            'route_entropy': getattr(self.args, 'loss_route_entropy_weight', 0.003),
+            'polarity': getattr(self.args, 'loss_polarity_weight', 0.03),
         }
+
+    def _polarity_loss(self, pred, labels):
+        non_zero_mask = labels.ne(0).view(-1)
+        if not torch.any(non_zero_mask):
+            return torch.tensor(0.0, device=labels.device)
+        pred = pred.view(-1)[non_zero_mask]
+        targets = (labels.view(-1)[non_zero_mask] > 0).float()
+        return F.binary_cross_entropy_with_logits(pred, targets)
 
     def _task_loss_weights(self):
         original_dlf = getattr(self.args, 'use_original_dlf_training', False)
@@ -234,9 +245,12 @@ class DLF():
             loss_weights['orth'],
         )
         logger.info(
-            "Evidence conflict weights: conflict=%s, reliability=%s",
+            "Evidence conflict weights: conflict=%s, reliability=%s, evidence=%s, route_entropy=%s, polarity=%s",
             loss_weights['conflict'],
             loss_weights['reliability'],
+            loss_weights['evidence'],
+            loss_weights['route_entropy'],
+            loss_weights['polarity'],
         )
         logger.info(
             "Task loss weights: all=%s, c=%s, l_hetero=%s, v_hetero=%s, a_hetero=%s",
@@ -342,6 +356,12 @@ class DLF():
 
                     loss_conflict = torch.tensor(0.0, device=self.args.device)
                     loss_reliability = torch.tensor(0.0, device=self.args.device)
+                    loss_evidence = torch.tensor(0.0, device=self.args.device)
+                    loss_route_entropy = torch.tensor(0.0, device=self.args.device)
+                    loss_polarity = self._polarity_loss(output['output_logit'], labels)
+                    if output.get('logits_evidence') is not None:
+                        loss_evidence = self.criterion(output['logits_evidence'], labels)
+                        loss_polarity = loss_polarity + self._polarity_loss(output['logits_evidence'], labels)
                     conflict_stats = output.get('conflict_stats', None)
                     if conflict_stats is not None:
                         loss_conflict = (
@@ -354,6 +374,7 @@ class DLF():
                             conflict_stats['reliability_target'],
                             reduction='batchmean',
                         )
+                        loss_route_entropy = conflict_stats['evidence_entropy'].mean()
                         with torch.no_grad():
                             for key in [
                                 'conflict_la',
@@ -393,6 +414,18 @@ class DLF():
                                 conflict_metric_sums.get('reliability_loss', 0.0)
                                 + loss_reliability.detach().item()
                             )
+                            conflict_metric_sums['evidence_loss'] = (
+                                conflict_metric_sums.get('evidence_loss', 0.0)
+                                + loss_evidence.detach().item()
+                            )
+                            conflict_metric_sums['route_entropy_loss'] = (
+                                conflict_metric_sums.get('route_entropy_loss', 0.0)
+                                + loss_route_entropy.detach().item()
+                            )
+                            conflict_metric_sums['polarity_loss'] = (
+                                conflict_metric_sums.get('polarity_loss', 0.0)
+                                + loss_polarity.detach().item()
+                            )
                             conflict_metric_count += 1
 
                     # overall loss L_DLF
@@ -405,6 +438,9 @@ class DLF():
                         + loss_weights['orth'] * loss_ort
                         + loss_weights['conflict'] * loss_conflict
                         + loss_weights['reliability'] * loss_reliability
+                        + loss_weights['evidence'] * loss_evidence
+                        + loss_weights['route_entropy'] * loss_route_entropy
+                        + loss_weights['polarity'] * loss_polarity
                     )
                 
                     combined_loss.backward()

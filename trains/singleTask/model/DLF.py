@@ -215,6 +215,7 @@ class EvidenceConflictModule(nn.Module):
         gate_scale=0.5,
         language_prior=0.2,
         reliability_temperature=1.0,
+        route_temperature=1.0,
     ):
         super().__init__()
         hidden_dim = hidden_dim or embed_dim
@@ -222,6 +223,7 @@ class EvidenceConflictModule(nn.Module):
         self.gate_scale = gate_scale
         self.language_prior = language_prior
         self.reliability_temperature = reliability_temperature
+        self.route_temperature = route_temperature
 
         pair_dim = embed_dim * 4 + 1
         mod_dim = embed_dim + 4
@@ -311,7 +313,8 @@ class EvidenceConflictModule(nn.Module):
             dim=-1,
         )
         language_bias = scores.new_tensor([self.language_prior, 0.0, 0.0]).view(1, 3)
-        return F.softmax(scores + language_bias, dim=-1)
+        temperature = max(self.route_temperature, 1e-6)
+        return F.softmax((scores + language_bias) / temperature, dim=-1)
 
     def forward(self, h_l, h_v, h_a, logit_l, logit_v, logit_a, logit_c):
         diff_la = torch.abs(logit_l - logit_a)
@@ -549,7 +552,9 @@ class DLF(nn.Module):
                 gate_scale=getattr(args, 'conflict_gate_scale', 0.5),
                 language_prior=getattr(args, 'conflict_language_prior', 0.2),
                 reliability_temperature=getattr(args, 'conflict_reliability_temperature', 1.0),
+                route_temperature=getattr(args, 'conflict_route_temperature', 1.0),
             )
+            self.out_layer_evidence = nn.Linear(self.d_l, output_dim)
         
     def get_network(self, self_type='l', layers=-1):
         if self_type in ['l', 'al', 'vl']:
@@ -750,6 +755,7 @@ class DLF(nn.Module):
             s_a = s_a + 0.3 * aligned_a
 
         conflict_stats = None
+        logits_evidence = None
         if self.use_evidence_conflict:
             (
                 last_h_l,
@@ -767,6 +773,7 @@ class DLF(nn.Module):
                 logits_a_high,
                 logits_c,
             )
+            logits_evidence = self.out_layer_evidence(evidence_h)
             last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion, evidence_h, conflict_summary], dim=1)
         else:
             last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion], dim=1)
@@ -801,6 +808,7 @@ class DLF(nn.Module):
             'logits_v_hetero': logits_v_high,
             'logits_a_hetero': logits_a_high,
             'logits_c': logits_c,
+            'logits_evidence': logits_evidence,
             'output_logit': output,
         }
         if core_lfa_gates is not None:
