@@ -1,14 +1,15 @@
 """
 Full-training entrypoint for F14 edge-aware text-prior graph DLF on MOSEI.
 
-MOSEI is larger and already strong under F10, so this configuration keeps the
-evidence graph conservative: it lets edge evidence guide routing without
-overpowering the original DLF task losses.
+MOSEI is larger and already strong under F10, so this configuration uses a
+conservative evidence-GAT residual controller: edge evidence gradually guides
+disentanglement, Core-LFA routing, and final prediction without overpowering
+the original DLF task losses in the first epochs.
 """
 from run import DLF_run
 
 
-EXPERIMENT_NAME = 'F14-edge-aware-graph-mosei'
+EXPERIMENT_NAME = 'F14-mosei-evidence-gat-residual'
 
 F14_MOSEI_CONFIG = {
     'use_original_dlf_training': True,
@@ -20,14 +21,16 @@ F14_MOSEI_CONFIG = {
     'checkpoint_corr_weight': 0.15,
     'checkpoint_mae_weight': 0.12,
     'checkpoint_loss_weight': 0.05,
-    'early_stop': 8,
+    'early_stop': 6,
     'update_epochs': 10,
     'batch_size': 32,
     'learning_rate': 0.0001,
     'bert_learning_rate': 2e-5,
     'weight_decay': 0.006,
     'grad_clip': 0.5,
-    'patience': 7,
+    'patience': 5,
+    'diagnostic_log_mode': 'compact',
+    'save_epoch_checkpoints': False,
     'nlevels': 2,
     'text_dropout': 0.1,
     'attn_dropout_a': 0.0,
@@ -44,22 +47,27 @@ F14_MOSEI_CONFIG = {
     'use_text_prior_evidence_graph': True,
     'eaf_hidden_dim': 100,
     'eaf_dropout': 0.15,
-    'eaf_disentangle_gate_scale': 0.08,
-    'eaf_enhance_gate_scale': 0.12,
-    'eaf_language_prior': 0.25,
-    'eaf_nontext_edge_scale': 0.35,
+    'eaf_disentangle_gate_scale': 0.055,
+    'eaf_enhance_gate_scale': 0.09,
+    'eaf_language_prior': 0.28,
+    'eaf_nontext_edge_scale': 0.28,
     'eaf_reliability_temperature': 0.75,
     'eaf_separation_margin': 0.45,
+    'eaf_residual_scale': 0.02,
     'use_evidence_conflict': True,
     'conflict_summary_dim': 50,
     'conflict_hidden_dim': 100,
     'conflict_dropout': 0.1,
-    'conflict_delta_scale': 0.18,
-    'conflict_gate_scale': 0.45,
-    'conflict_language_prior': 0.12,
+    'conflict_delta_scale': 0.12,
+    'conflict_gate_scale': 0.30,
+    'conflict_language_prior': 0.14,
     'conflict_reliability_temperature': 0.9,
     'conflict_route_temperature': 0.85,
-    'conflict_graph_route_scale': 0.55,
+    'conflict_graph_route_scale': 0.45,
+    'evidence_residual_alpha': 0.06,
+    'evidence_loss_warmup_epochs': 3,
+    'evidence_loss_ramp_epochs': 6,
+    'evidence_loss_start_scale': 0.10,
     'graph_target_temperature': 0.8,
     'edge_target_temperature': 1.1,
     'edge_polarity_temperature': 1.0,
@@ -69,16 +77,16 @@ F14_MOSEI_CONFIG = {
     'loss_sim_weight': 0.01,
     'loss_orth_weight': 0.01,
     'loss_conflict_weight': 0.006,
-    'loss_reliability_weight': 0.008,
-    'loss_evidence_weight': 0.035,
+    'loss_reliability_weight': 0.006,
+    'loss_evidence_weight': 0.02,
     'loss_route_entropy_weight': 0.001,
-    'loss_polarity_weight': 0.018,
-    'loss_early_conflict_weight': 0.004,
+    'loss_polarity_weight': 0.01,
+    'loss_early_conflict_weight': 0.003,
     'loss_early_disentangle_weight': 0.002,
-    'loss_graph_reliability_weight': 0.018,
-    'loss_edge_reliability_weight': 0.012,
-    'loss_edge_polarity_weight': 0.012,
-    'loss_edge_diversity_weight': 0.002,
+    'loss_graph_reliability_weight': 0.01,
+    'loss_edge_reliability_weight': 0.008,
+    'loss_edge_polarity_weight': 0.006,
+    'loss_edge_diversity_weight': 0.0015,
     'loss_task_all_weight': 1.0,
     'loss_task_c_weight': 1.0,
     'loss_task_l_hetero_weight': 3.0,

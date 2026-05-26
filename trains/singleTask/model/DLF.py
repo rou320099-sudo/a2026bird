@@ -396,6 +396,7 @@ class TextPriorEvidenceGraphModule(nn.Module):
         nontext_edge_scale=0.3,
         reliability_temperature=0.8,
         separation_margin=0.5,
+        residual_scale=0.05,
     ):
         super().__init__()
         hidden_dim = hidden_dim or embed_dim
@@ -405,8 +406,9 @@ class TextPriorEvidenceGraphModule(nn.Module):
         self.nontext_edge_scale = nontext_edge_scale
         self.reliability_temperature = reliability_temperature
         self.separation_margin = separation_margin
+        self.residual_scale = residual_scale
 
-        pair_dim = embed_dim * 4
+        pair_dim = embed_dim * 4 + 1
         self.node_encoder = nn.Sequential(
             nn.LayerNorm(embed_dim * 2),
             nn.Linear(embed_dim * 2, hidden_dim),
@@ -441,7 +443,34 @@ class TextPriorEvidenceGraphModule(nn.Module):
                 for _ in range(3)
             ]
         )
+        self.shared_adapter = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim + 2),
+                    nn.Linear(embed_dim + 2, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, embed_dim),
+                )
+                for _ in range(3)
+            ]
+        )
+        self.specific_adapter = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim + 2),
+                    nn.Linear(embed_dim + 2, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, embed_dim),
+                )
+                for _ in range(3)
+            ]
+        )
         for mlp in self.gate_mlp:
+            nn.init.zeros_(mlp[-1].weight)
+            nn.init.zeros_(mlp[-1].bias)
+        for mlp in list(self.shared_adapter) + list(self.specific_adapter):
             nn.init.zeros_(mlp[-1].weight)
             nn.init.zeros_(mlp[-1].bias)
 
@@ -449,7 +478,8 @@ class TextPriorEvidenceGraphModule(nn.Module):
         return s_m.mean(dim=-1), c_m.mean(dim=-1)
 
     def _pair_feature(self, left, right):
-        return torch.cat([left, right, torch.abs(left - right), left * right], dim=-1)
+        cosine = F.cosine_similarity(left, right, dim=-1, eps=1e-8).unsqueeze(-1)
+        return torch.cat([left, right, torch.abs(left - right), left * right, cosine], dim=-1)
 
     def _distance_target(self, left, right):
         distance = torch.norm(left - right, dim=-1, keepdim=True)
@@ -535,6 +565,7 @@ class TextPriorEvidenceGraphModule(nn.Module):
         edge_diversity = edge_supports.std(dim=-1, unbiased=False)
 
         shared_gates, specific_gates, enhance_gates = [], [], []
+        shared_residuals, specific_residuals = [], []
         for index, graph_node in enumerate(graph_nodes):
             reliability = evidence_weights[:, index:index + 1]
             gate_input = torch.cat([graph_node, relations[index], reliability], dim=-1)
@@ -543,6 +574,8 @@ class TextPriorEvidenceGraphModule(nn.Module):
             shared_gates.append(1.0 + self.disentangle_gate_scale * torch.tanh(raw_shared + relation))
             specific_gates.append(1.0 + self.disentangle_gate_scale * torch.tanh(raw_specific - relation))
             enhance_gates.append(1.0 + self.enhance_gate_scale * torch.tanh(raw_enhance + relation))
+            shared_residuals.append(self.residual_scale * torch.tanh(self.shared_adapter[index](gate_input)))
+            specific_residuals.append(self.residual_scale * torch.tanh(self.specific_adapter[index](gate_input)))
 
         enhance_gate = torch.cat(enhance_gates, dim=-1)
         text_audio_gate = 1.0 + self.enhance_gate_scale * torch.tanh(relation_la)
@@ -555,12 +588,12 @@ class TextPriorEvidenceGraphModule(nn.Module):
             'text_nonverbal': text_nonverbal_gate,
         }
 
-        adjusted_s_l = s_l * specific_gates[0].unsqueeze(-1)
-        adjusted_s_v = s_v * specific_gates[1].unsqueeze(-1)
-        adjusted_s_a = s_a * specific_gates[2].unsqueeze(-1)
-        adjusted_c_l = c_l * shared_gates[0].unsqueeze(-1)
-        adjusted_c_v = c_v * shared_gates[1].unsqueeze(-1)
-        adjusted_c_a = c_a * shared_gates[2].unsqueeze(-1)
+        adjusted_s_l = s_l * specific_gates[0].unsqueeze(-1) + specific_residuals[0].unsqueeze(-1)
+        adjusted_s_v = s_v * specific_gates[1].unsqueeze(-1) + specific_residuals[1].unsqueeze(-1)
+        adjusted_s_a = s_a * specific_gates[2].unsqueeze(-1) + specific_residuals[2].unsqueeze(-1)
+        adjusted_c_l = c_l * shared_gates[0].unsqueeze(-1) + shared_residuals[0].unsqueeze(-1)
+        adjusted_c_v = c_v * shared_gates[1].unsqueeze(-1) + shared_residuals[1].unsqueeze(-1)
+        adjusted_c_a = c_a * shared_gates[2].unsqueeze(-1) + shared_residuals[2].unsqueeze(-1)
 
         adjusted_s_l_summary = adjusted_s_l.mean(dim=-1)
         adjusted_s_v_summary = adjusted_s_v.mean(dim=-1)
@@ -602,6 +635,12 @@ class TextPriorEvidenceGraphModule(nn.Module):
             'early_enhance_gate_l': enhance_gates[0],
             'early_enhance_gate_v': enhance_gates[1],
             'early_enhance_gate_a': enhance_gates[2],
+            'early_shared_residual_l': torch.norm(shared_residuals[0], dim=-1, keepdim=True),
+            'early_shared_residual_v': torch.norm(shared_residuals[1], dim=-1, keepdim=True),
+            'early_shared_residual_a': torch.norm(shared_residuals[2], dim=-1, keepdim=True),
+            'early_specific_residual_l': torch.norm(specific_residuals[0], dim=-1, keepdim=True),
+            'early_specific_residual_v': torch.norm(specific_residuals[1], dim=-1, keepdim=True),
+            'early_specific_residual_a': torch.norm(specific_residuals[2], dim=-1, keepdim=True),
             'early_evidence_weight_l': evidence_weights[:, 0:1],
             'early_evidence_weight_v': evidence_weights[:, 1:2],
             'early_evidence_weight_a': evidence_weights[:, 2:3],
@@ -885,6 +924,7 @@ class DLF(nn.Module):
         self.use_evidence_conflict = getattr(args, 'use_evidence_conflict', False)
         self.use_evidence_aware_flow = getattr(args, 'use_evidence_aware_flow', False)
         self.use_text_prior_evidence_graph = getattr(args, 'use_text_prior_evidence_graph', False)
+        self.evidence_residual_alpha = getattr(args, 'evidence_residual_alpha', 0.0)
         self.conflict_summary_dim = getattr(args, 'conflict_summary_dim', self.d_l)
         combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3
         if self.use_evidence_conflict:
@@ -999,6 +1039,7 @@ class DLF(nn.Module):
                     nontext_edge_scale=getattr(args, 'eaf_nontext_edge_scale', 0.3),
                     reliability_temperature=getattr(args, 'eaf_reliability_temperature', 0.8),
                     separation_margin=getattr(args, 'eaf_separation_margin', 0.5),
+                    residual_scale=getattr(args, 'eaf_residual_scale', 0.05),
                 )
             else:
                 self.evidence_aware_flow = EvidenceAwareFlowModule(
@@ -1268,6 +1309,8 @@ class DLF(nn.Module):
         last_hs_proj = self.layer_norm_final(last_hs_proj)  # 新增：LayerNorm稳定训练
 
         output = self.out_layer(last_hs_proj)
+        if logits_evidence is not None and self.evidence_residual_alpha > 0.0:
+            output = output + self.evidence_residual_alpha * logits_evidence
 
         res = {
             'origin_l': proj_x_l,

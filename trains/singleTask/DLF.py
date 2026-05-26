@@ -198,6 +198,17 @@ class DLF():
             'a': getattr(self.args, 'loss_task_a_hetero_weight', 1.0),
         }
 
+    def _evidence_loss_ramp(self, epoch):
+        warmup_epochs = max(getattr(self.args, 'evidence_loss_warmup_epochs', 0), 0)
+        ramp_epochs = max(getattr(self.args, 'evidence_loss_ramp_epochs', 0), 0)
+        start_scale = getattr(self.args, 'evidence_loss_start_scale', 0.0)
+        if epoch <= warmup_epochs:
+            return start_scale
+        if ramp_epochs == 0:
+            return 1.0
+        progress = min(max((epoch - warmup_epochs) / ramp_epochs, 0.0), 1.0)
+        return start_scale + (1.0 - start_scale) * progress
+
     def _validation_composite_score(self, results):
         return (
             getattr(self.args, 'checkpoint_acc7_weight', 0.25) * results.get('Acc_7', 0.0)
@@ -208,6 +219,35 @@ class DLF():
             - getattr(self.args, 'checkpoint_mae_weight', 0.10) * results.get('MAE', 0.0)
             - getattr(self.args, 'checkpoint_loss_weight', 0.05) * results.get('Loss', 0.0)
         )
+
+    def _compact_diagnostic_metrics(self, metrics):
+        keys = [
+            'evidence_loss_scale',
+            'early_evidence_weight_l_mean',
+            'early_evidence_weight_v_mean',
+            'early_evidence_weight_a_mean',
+            'early_evidence_entropy_mean',
+            'graph_edge_diversity_mean',
+            'early_s_drift_l_mean',
+            'early_s_drift_v_mean',
+            'early_s_drift_a_mean',
+            'early_c_drift_l_mean',
+            'early_c_drift_v_mean',
+            'early_c_drift_a_mean',
+            'early_shared_residual_l_mean',
+            'early_shared_residual_v_mean',
+            'early_shared_residual_a_mean',
+            'early_specific_residual_l_mean',
+            'early_specific_residual_v_mean',
+            'early_specific_residual_a_mean',
+            'graph_reliability_loss',
+            'edge_reliability_loss',
+            'edge_polarity_loss',
+            'evidence_loss',
+            'polarity_loss',
+            'evidence_drift_mean',
+        ]
+        return {key: metrics[key] for key in keys if key in metrics}
 
     def _log_model_switches(self, model):
         logger.info(
@@ -299,6 +339,12 @@ class DLF():
             task_loss_weights['a'],
         )
         logger.info(
+            "Evidence loss ramp: warmup_epochs=%s, ramp_epochs=%s, start_scale=%s",
+            getattr(self.args, 'evidence_loss_warmup_epochs', 0),
+            getattr(self.args, 'evidence_loss_ramp_epochs', 0),
+            getattr(self.args, 'evidence_loss_start_scale', 0.0),
+        )
+        logger.info(
             "F10 core LFA upgrade: enabled=%s, heads=%s, hidden=%s, dropout=%s, "
             "text_alpha=%s, nonverbal_alpha=%s",
             getattr(self.args, 'use_core_lfa_upgrade', False),
@@ -311,6 +357,7 @@ class DLF():
         
         while True:
             epochs += 1
+            evidence_loss_scale = self._evidence_loss_ramp(epochs)
             y_pred, y_true = [], []
             for mod in model:
                 mod.train()
@@ -494,6 +541,12 @@ class DLF():
                                 'early_enhance_gate_l',
                                 'early_enhance_gate_v',
                                 'early_enhance_gate_a',
+                                'early_shared_residual_l',
+                                'early_shared_residual_v',
+                                'early_shared_residual_a',
+                                'early_specific_residual_l',
+                                'early_specific_residual_v',
+                                'early_specific_residual_a',
                                 'early_evidence_weight_l',
                                 'early_evidence_weight_v',
                                 'early_evidence_weight_a',
@@ -645,17 +698,17 @@ class DLF():
                         + loss_weights['specific'] * loss_s_sr
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
-                        + loss_weights['conflict'] * loss_conflict
-                        + loss_weights['reliability'] * loss_reliability
-                        + loss_weights['evidence'] * loss_evidence
-                        + loss_weights['route_entropy'] * loss_route_entropy
-                        + loss_weights['polarity'] * loss_polarity
-                        + loss_weights['early_conflict'] * loss_early_conflict
-                        + loss_weights['early_disentangle'] * loss_early_disentangle
-                        + loss_weights['graph_reliability'] * loss_graph_reliability
-                        + loss_weights['edge_reliability'] * loss_edge_reliability
-                        + loss_weights['edge_polarity'] * loss_edge_polarity
-                        + loss_weights['edge_diversity'] * loss_edge_diversity
+                        + evidence_loss_scale * loss_weights['conflict'] * loss_conflict
+                        + evidence_loss_scale * loss_weights['reliability'] * loss_reliability
+                        + evidence_loss_scale * loss_weights['evidence'] * loss_evidence
+                        + evidence_loss_scale * loss_weights['route_entropy'] * loss_route_entropy
+                        + evidence_loss_scale * loss_weights['polarity'] * loss_polarity
+                        + evidence_loss_scale * loss_weights['early_conflict'] * loss_early_conflict
+                        + evidence_loss_scale * loss_weights['early_disentangle'] * loss_early_disentangle
+                        + evidence_loss_scale * loss_weights['graph_reliability'] * loss_graph_reliability
+                        + evidence_loss_scale * loss_weights['edge_reliability'] * loss_edge_reliability
+                        + evidence_loss_scale * loss_weights['edge_polarity'] * loss_edge_polarity
+                        + evidence_loss_scale * loss_weights['edge_diversity'] * loss_edge_diversity
                     )
                 
                     combined_loss.backward()
@@ -694,6 +747,9 @@ class DLF():
                     key: round(value / conflict_metric_count, 4)
                     for key, value in conflict_metric_sums.items()
                 }
+                averaged_conflict_metrics['evidence_loss_scale'] = round(evidence_loss_scale, 4)
+                if getattr(self.args, 'diagnostic_log_mode', 'compact') == 'compact':
+                    averaged_conflict_metrics = self._compact_diagnostic_metrics(averaged_conflict_metrics)
                 logger.info("Evidence conflict diagnostics: %s", dict_to_str(averaged_conflict_metrics))
             # validation
             val_results = self.do_test(model[0], dataloader['valid'], mode="VAL")
@@ -705,8 +761,9 @@ class DLF():
                 scheduler.step()  # Warmup+CosineDecay: epoch-based schedule.
             # save each epoch model
             os.makedirs(self.args['model_save_dir'], exist_ok=True)
-            ckpt_path = os.path.join(self.args['model_save_dir'], f"{self.args.dataset_name}_{epochs}.pth")
-            torch.save(model[0].state_dict(), ckpt_path)
+            if getattr(self.args, 'save_epoch_checkpoints', True):
+                ckpt_path = os.path.join(self.args['model_save_dir'], f"{self.args.dataset_name}_{epochs}.pth")
+                torch.save(model[0].state_dict(), ckpt_path)
             # save best model (使用EMA权重)
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
