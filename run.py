@@ -86,7 +86,10 @@ def DLF_run(
     args = get_config_regression(model_name, dataset_name, config_file)
     args.is_training = is_training
     args.mode = mode # train or test
-    args['model_save_path'] = str(model_save_dir / f"{args['model_name']}-{args['dataset_name']}.pth")
+    base_model_name = f"{args['model_name']}-{args['dataset_name']}"
+    args['model_save_path_loss'] = str(model_save_dir / f"{base_model_name}-best-loss.pth")
+    args['model_save_path_composite'] = str(model_save_dir / f"{base_model_name}-best-composite.pth")
+    args['model_save_path'] = args['model_save_path_loss']
     args['model_save_dir'] = str(model_save_dir)
     args['res_save_dir'] = str(res_save_dir)
     args['log_dir'] = str(log_dir)
@@ -100,6 +103,10 @@ def DLF_run(
     args['feature_V'] = feature_V
     if config:
         args.update(config)
+    if getattr(args, 'checkpoint_strategy', 'loss') == 'composite':
+        args['model_save_path'] = args['model_save_path_composite']
+    else:
+        args['model_save_path'] = args['model_save_path_loss']
 
 
     res_save_dir = Path(res_save_dir) / "normal"

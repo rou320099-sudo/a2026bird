@@ -137,7 +137,7 @@ class CoreLanguageGuidedInteractionModule(nn.Module):
     def _refine_branch(self, branch, idx):
         return self.branch_ln[idx](branch + self.branch_ffn[idx](branch))
 
-    def forward(self, s_l, s_v, s_a):
+    def forward(self, s_l, s_v, s_a, evidence_gates=None):
         l_seq = self._seq_to_batch(s_l)
         v_seq = self._seq_to_batch(s_v)
         a_seq = self._seq_to_batch(s_a)
@@ -169,8 +169,26 @@ class CoreLanguageGuidedInteractionModule(nn.Module):
             need_weights=True,
         )
 
-        a_branch = l_anchor + self.nonverbal_alpha * a_gate.unsqueeze(1) * self.dropout(a_context)
-        v_branch = l_anchor + self.nonverbal_alpha * v_gate.unsqueeze(1) * self.dropout(v_context)
+        if isinstance(evidence_gates, dict):
+            modality_gates = evidence_gates.get('modality', None)
+            if modality_gates is None:
+                l_evidence_gate = a_evidence_gate = v_evidence_gate = 1.0
+            else:
+                l_evidence_gate = modality_gates[:, 0:1].unsqueeze(1)
+                v_evidence_gate = modality_gates[:, 1:2].unsqueeze(1)
+                a_evidence_gate = modality_gates[:, 2:3].unsqueeze(1)
+            a_evidence_gate = evidence_gates.get('text_audio', a_evidence_gate).unsqueeze(1)
+            v_evidence_gate = evidence_gates.get('text_vision', v_evidence_gate).unsqueeze(1)
+            l_evidence_gate = evidence_gates.get('text_nonverbal', l_evidence_gate).unsqueeze(1)
+        elif evidence_gates is None:
+            l_evidence_gate = a_evidence_gate = v_evidence_gate = 1.0
+        else:
+            l_evidence_gate = evidence_gates[:, 0:1].unsqueeze(1)
+            v_evidence_gate = evidence_gates[:, 1:2].unsqueeze(1)
+            a_evidence_gate = evidence_gates[:, 2:3].unsqueeze(1)
+
+        a_branch = l_anchor + self.nonverbal_alpha * a_evidence_gate * a_gate.unsqueeze(1) * self.dropout(a_context)
+        v_branch = l_anchor + self.nonverbal_alpha * v_evidence_gate * v_gate.unsqueeze(1) * self.dropout(v_context)
         a_branch = self._refine_branch(a_branch, 1)
         v_branch = self._refine_branch(v_branch, 2)
 
@@ -183,7 +201,7 @@ class CoreLanguageGuidedInteractionModule(nn.Module):
             nonverbal_memory,
             need_weights=True,
         )
-        l_branch = l_anchor + self.text_alpha * l_gate.unsqueeze(1) * self.dropout(l_context)
+        l_branch = l_anchor + self.text_alpha * l_evidence_gate * l_gate.unsqueeze(1) * self.dropout(l_context)
         l_branch = self._refine_branch(l_branch, 0)
 
         gates = torch.stack([l_gate, v_gate, a_gate], dim=1)
@@ -202,6 +220,411 @@ class CoreLanguageGuidedInteractionModule(nn.Module):
         )
 
 
+class EvidenceAwareFlowModule(nn.Module):
+    """Use early evidence conflict to regulate DLF disentanglement and enhancement."""
+
+    def __init__(
+        self,
+        embed_dim,
+        hidden_dim=None,
+        dropout=0.1,
+        disentangle_gate_scale=0.15,
+        enhance_gate_scale=0.25,
+        language_prior=0.2,
+        separation_margin=0.5,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.disentangle_gate_scale = disentangle_gate_scale
+        self.enhance_gate_scale = enhance_gate_scale
+        self.language_prior = language_prior
+        self.separation_margin = separation_margin
+
+        pair_dim = embed_dim * 4
+        mod_dim = embed_dim * 2
+        self.conflict_mlp = nn.Sequential(
+            nn.LayerNorm(pair_dim),
+            nn.Linear(pair_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+            nn.Sigmoid(),
+        )
+        self.gate_mlp = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(mod_dim),
+                    nn.Linear(mod_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, 3),
+                )
+                for _ in range(3)
+            ]
+        )
+        for mlp in self.gate_mlp:
+            nn.init.zeros_(mlp[-1].weight)
+            nn.init.zeros_(mlp[-1].bias)
+
+    def _summarize(self, s_m, c_m):
+        return s_m.mean(dim=-1), c_m.mean(dim=-1)
+
+    def _pair_feature(self, left, right):
+        return torch.cat([left, right, torch.abs(left - right), left * right], dim=-1)
+
+    def _distance_target(self, left, right):
+        distance = torch.norm(left - right, dim=-1, keepdim=True)
+        scale = torch.norm(left, dim=-1, keepdim=True) + torch.norm(right, dim=-1, keepdim=True) + 1e-8
+        return torch.clamp(distance / scale, 0.0, 1.0).detach()
+
+    def _feature_drift(self, adjusted, original):
+        return torch.norm(adjusted - original, dim=(1, 2)) / (torch.norm(original, dim=(1, 2)) + 1e-8)
+
+    def forward(self, s_l, s_v, s_a, c_l, c_v, c_a):
+        s_l_summary, c_l_summary = self._summarize(s_l, c_l)
+        s_v_summary, c_v_summary = self._summarize(s_v, c_v)
+        s_a_summary, c_a_summary = self._summarize(s_a, c_a)
+
+        e_l = s_l_summary + c_l_summary
+        e_v = s_v_summary + c_v_summary
+        e_a = s_a_summary + c_a_summary
+
+        conflict_la = self.conflict_mlp(self._pair_feature(e_l, e_a))
+        conflict_lv = self.conflict_mlp(self._pair_feature(e_l, e_v))
+        conflict_av = self.conflict_mlp(self._pair_feature(e_a, e_v))
+        target_la = self._distance_target(e_l, e_a)
+        target_lv = self._distance_target(e_l, e_v)
+        target_av = self._distance_target(e_a, e_v)
+
+        conflict_l = (conflict_la + conflict_lv) / 2.0
+        conflict_v = (conflict_lv + conflict_av) / 2.0
+        conflict_a = (conflict_la + conflict_av) / 2.0
+        conflicts = [conflict_l, conflict_v, conflict_a]
+        summaries = [
+            torch.cat([s_l_summary, c_l_summary], dim=-1),
+            torch.cat([s_v_summary, c_v_summary], dim=-1),
+            torch.cat([s_a_summary, c_a_summary], dim=-1),
+        ]
+
+        shared_gates, specific_gates, enhance_gates = [], [], []
+        for index, summary in enumerate(summaries):
+            raw_shared, raw_specific, raw_enhance = self.gate_mlp[index](summary).chunk(3, dim=-1)
+            centered_conflict = conflicts[index] - 0.5
+            shared_gates.append(1.0 - self.disentangle_gate_scale * torch.tanh(raw_shared + centered_conflict))
+            specific_gates.append(1.0 + self.disentangle_gate_scale * torch.tanh(raw_specific + centered_conflict))
+            enhance_gates.append(1.0 + self.enhance_gate_scale * torch.tanh(raw_enhance + centered_conflict))
+
+        enhance_gate = torch.cat(enhance_gates, dim=-1)
+        language_bias = enhance_gate.new_tensor([self.language_prior, 0.0, 0.0]).view(1, 3)
+        evidence_weights = F.softmax(enhance_gate + language_bias, dim=-1)
+        evidence_entropy = -(evidence_weights * torch.log(evidence_weights + 1e-8)).sum(dim=-1)
+
+        adjusted_s_l = s_l * specific_gates[0].unsqueeze(-1)
+        adjusted_s_v = s_v * specific_gates[1].unsqueeze(-1)
+        adjusted_s_a = s_a * specific_gates[2].unsqueeze(-1)
+        adjusted_c_l = c_l * shared_gates[0].unsqueeze(-1)
+        adjusted_c_v = c_v * shared_gates[1].unsqueeze(-1)
+        adjusted_c_a = c_a * shared_gates[2].unsqueeze(-1)
+
+        adjusted_s_l_summary = adjusted_s_l.mean(dim=-1)
+        adjusted_s_v_summary = adjusted_s_v.mean(dim=-1)
+        adjusted_s_a_summary = adjusted_s_a.mean(dim=-1)
+        adjusted_c_l_summary = adjusted_c_l.mean(dim=-1)
+        adjusted_c_v_summary = adjusted_c_v.mean(dim=-1)
+        adjusted_c_a_summary = adjusted_c_a.mean(dim=-1)
+
+        shared_la = F.mse_loss(adjusted_c_l_summary, adjusted_c_a_summary, reduction='none').mean(dim=-1, keepdim=True)
+        shared_lv = F.mse_loss(adjusted_c_l_summary, adjusted_c_v_summary, reduction='none').mean(dim=-1, keepdim=True)
+        shared_av = F.mse_loss(adjusted_c_a_summary, adjusted_c_v_summary, reduction='none').mean(dim=-1, keepdim=True)
+        specific_la = torch.norm(adjusted_s_l_summary - adjusted_s_a_summary, dim=-1, keepdim=True)
+        specific_lv = torch.norm(adjusted_s_l_summary - adjusted_s_v_summary, dim=-1, keepdim=True)
+        specific_av = torch.norm(adjusted_s_a_summary - adjusted_s_v_summary, dim=-1, keepdim=True)
+        shared_consistency = (
+            (1.0 - conflict_la.detach()) * shared_la
+            + (1.0 - conflict_lv.detach()) * shared_lv
+            + (1.0 - conflict_av.detach()) * shared_av
+        ) / 3.0
+        specific_separation = (
+            conflict_la.detach() * F.relu(self.separation_margin - specific_la)
+            + conflict_lv.detach() * F.relu(self.separation_margin - specific_lv)
+            + conflict_av.detach() * F.relu(self.separation_margin - specific_av)
+        ) / 3.0
+
+        stats = {
+            'early_conflict_la': conflict_la,
+            'early_conflict_lv': conflict_lv,
+            'early_conflict_av': conflict_av,
+            'early_conflict_target_la': target_la,
+            'early_conflict_target_lv': target_lv,
+            'early_conflict_target_av': target_av,
+            'early_shared_gate_l': shared_gates[0],
+            'early_shared_gate_v': shared_gates[1],
+            'early_shared_gate_a': shared_gates[2],
+            'early_specific_gate_l': specific_gates[0],
+            'early_specific_gate_v': specific_gates[1],
+            'early_specific_gate_a': specific_gates[2],
+            'early_enhance_gate_l': enhance_gates[0],
+            'early_enhance_gate_v': enhance_gates[1],
+            'early_enhance_gate_a': enhance_gates[2],
+            'early_evidence_weight_l': evidence_weights[:, 0:1],
+            'early_evidence_weight_v': evidence_weights[:, 1:2],
+            'early_evidence_weight_a': evidence_weights[:, 2:3],
+            'early_evidence_entropy': evidence_entropy,
+            'early_s_drift_l': self._feature_drift(adjusted_s_l, s_l),
+            'early_s_drift_v': self._feature_drift(adjusted_s_v, s_v),
+            'early_s_drift_a': self._feature_drift(adjusted_s_a, s_a),
+            'early_c_drift_l': self._feature_drift(adjusted_c_l, c_l),
+            'early_c_drift_v': self._feature_drift(adjusted_c_v, c_v),
+            'early_c_drift_a': self._feature_drift(adjusted_c_a, c_a),
+            'early_shared_consistency': shared_consistency,
+            'early_specific_separation': specific_separation,
+        }
+        return adjusted_s_l, adjusted_s_v, adjusted_s_a, adjusted_c_l, adjusted_c_v, adjusted_c_a, enhance_gate, stats
+
+
+class TextPriorEvidenceGraphModule(nn.Module):
+    """Text-anchored modality graph for evidence-aware disentanglement and enhancement."""
+
+    def __init__(
+        self,
+        embed_dim,
+        hidden_dim=None,
+        dropout=0.1,
+        disentangle_gate_scale=0.12,
+        enhance_gate_scale=0.2,
+        language_prior=0.35,
+        nontext_edge_scale=0.3,
+        reliability_temperature=0.8,
+        separation_margin=0.5,
+    ):
+        super().__init__()
+        hidden_dim = hidden_dim or embed_dim
+        self.disentangle_gate_scale = disentangle_gate_scale
+        self.enhance_gate_scale = enhance_gate_scale
+        self.language_prior = language_prior
+        self.nontext_edge_scale = nontext_edge_scale
+        self.reliability_temperature = reliability_temperature
+        self.separation_margin = separation_margin
+
+        pair_dim = embed_dim * 4
+        self.node_encoder = nn.Sequential(
+            nn.LayerNorm(embed_dim * 2),
+            nn.Linear(embed_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, embed_dim),
+            nn.LayerNorm(embed_dim),
+        )
+        self.edge_encoder = nn.Sequential(
+            nn.LayerNorm(pair_dim),
+            nn.Linear(pair_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 3),
+        )
+        self.message_mlp = nn.Sequential(
+            nn.LayerNorm(pair_dim),
+            nn.Linear(pair_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, embed_dim),
+        )
+        self.gate_mlp = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(embed_dim + 2),
+                    nn.Linear(embed_dim + 2, hidden_dim),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(hidden_dim, 3),
+                )
+                for _ in range(3)
+            ]
+        )
+        for mlp in self.gate_mlp:
+            nn.init.zeros_(mlp[-1].weight)
+            nn.init.zeros_(mlp[-1].bias)
+
+    def _summarize(self, s_m, c_m):
+        return s_m.mean(dim=-1), c_m.mean(dim=-1)
+
+    def _pair_feature(self, left, right):
+        return torch.cat([left, right, torch.abs(left - right), left * right], dim=-1)
+
+    def _distance_target(self, left, right):
+        distance = torch.norm(left - right, dim=-1, keepdim=True)
+        scale = torch.norm(left, dim=-1, keepdim=True) + torch.norm(right, dim=-1, keepdim=True) + 1e-8
+        return torch.clamp(distance / scale, 0.0, 1.0).detach()
+
+    def _feature_drift(self, adjusted, original):
+        return torch.norm(adjusted - original, dim=(1, 2)) / (torch.norm(original, dim=(1, 2)) + 1e-8)
+
+    def _edge(self, left, right):
+        pair = self._pair_feature(left, right)
+        raw_support, raw_conflict, raw_attention = self.edge_encoder(pair).chunk(3, dim=-1)
+        support = torch.sigmoid(raw_support)
+        conflict = torch.sigmoid(raw_conflict)
+        relation = support - conflict
+        message = self.message_mlp(pair)
+        return support, conflict, relation, raw_attention, message
+
+    def _two_message_update(self, node, left_message, right_message, left_score, right_score):
+        weights = F.softmax(torch.cat([left_score, right_score], dim=-1), dim=-1)
+        message = weights[:, 0:1] * left_message + weights[:, 1:2] * right_message
+        return node + message
+
+    def forward(self, s_l, s_v, s_a, c_l, c_v, c_a):
+        s_l_summary, c_l_summary = self._summarize(s_l, c_l)
+        s_v_summary, c_v_summary = self._summarize(s_v, c_v)
+        s_a_summary, c_a_summary = self._summarize(s_a, c_a)
+
+        l_summary = torch.cat([s_l_summary, c_l_summary], dim=-1)
+        v_summary = torch.cat([s_v_summary, c_v_summary], dim=-1)
+        a_summary = torch.cat([s_a_summary, c_a_summary], dim=-1)
+        h_l = self.node_encoder(l_summary)
+        h_v = self.node_encoder(v_summary)
+        h_a = self.node_encoder(a_summary)
+
+        support_la, conflict_la, relation_la, attn_la, msg_la = self._edge(h_l, h_a)
+        support_lv, conflict_lv, relation_lv, attn_lv, msg_lv = self._edge(h_l, h_v)
+        support_av, conflict_av, relation_av, attn_av, msg_av = self._edge(h_a, h_v)
+
+        target_la = self._distance_target(h_l, h_a)
+        target_lv = self._distance_target(h_l, h_v)
+        target_av = self._distance_target(h_a, h_v)
+
+        text_edge_bias = h_l.new_tensor(self.language_prior).view(1, 1)
+        nontext_edge_bias = h_l.new_tensor(self.nontext_edge_scale).view(1, 1)
+        graph_l = self._two_message_update(
+            h_l,
+            msg_la,
+            msg_lv,
+            attn_la + relation_la + text_edge_bias,
+            attn_lv + relation_lv + text_edge_bias,
+        )
+        graph_v = self._two_message_update(
+            h_v,
+            msg_lv,
+            msg_av,
+            attn_lv + relation_lv + text_edge_bias,
+            attn_av + self.nontext_edge_scale * relation_av + nontext_edge_bias,
+        )
+        graph_a = self._two_message_update(
+            h_a,
+            msg_la,
+            msg_av,
+            attn_la + relation_la + text_edge_bias,
+            attn_av + self.nontext_edge_scale * relation_av + nontext_edge_bias,
+        )
+
+        relation_l = (relation_la + relation_lv) / 2.0 + self.language_prior
+        relation_v = relation_lv + self.nontext_edge_scale * relation_av
+        relation_a = relation_la + self.nontext_edge_scale * relation_av
+        relations = [relation_l, relation_v, relation_a]
+        graph_nodes = [graph_l, graph_v, graph_a]
+
+        reliability_scores = torch.cat([relation_l, relation_v, relation_a], dim=-1)
+        language_bias = reliability_scores.new_tensor([self.language_prior, 0.0, 0.0]).view(1, 3)
+        evidence_weights = F.softmax(
+            (reliability_scores + language_bias) / max(self.reliability_temperature, 1e-6),
+            dim=-1,
+        )
+        evidence_entropy = -(evidence_weights * torch.log(evidence_weights + 1e-8)).sum(dim=-1)
+
+        shared_gates, specific_gates, enhance_gates = [], [], []
+        for index, graph_node in enumerate(graph_nodes):
+            reliability = evidence_weights[:, index:index + 1]
+            gate_input = torch.cat([graph_node, relations[index], reliability], dim=-1)
+            raw_shared, raw_specific, raw_enhance = self.gate_mlp[index](gate_input).chunk(3, dim=-1)
+            relation = relations[index]
+            shared_gates.append(1.0 + self.disentangle_gate_scale * torch.tanh(raw_shared + relation))
+            specific_gates.append(1.0 + self.disentangle_gate_scale * torch.tanh(raw_specific - relation))
+            enhance_gates.append(1.0 + self.enhance_gate_scale * torch.tanh(raw_enhance + relation))
+
+        enhance_gate = torch.cat(enhance_gates, dim=-1)
+        text_audio_gate = 1.0 + self.enhance_gate_scale * torch.tanh(relation_la)
+        text_vision_gate = 1.0 + self.enhance_gate_scale * torch.tanh(relation_lv)
+        text_nonverbal_gate = 1.0 + self.enhance_gate_scale * torch.tanh((relation_la + relation_lv) / 2.0)
+        core_lfa_gates = {
+            'modality': enhance_gate,
+            'text_audio': text_audio_gate,
+            'text_vision': text_vision_gate,
+            'text_nonverbal': text_nonverbal_gate,
+        }
+
+        adjusted_s_l = s_l * specific_gates[0].unsqueeze(-1)
+        adjusted_s_v = s_v * specific_gates[1].unsqueeze(-1)
+        adjusted_s_a = s_a * specific_gates[2].unsqueeze(-1)
+        adjusted_c_l = c_l * shared_gates[0].unsqueeze(-1)
+        adjusted_c_v = c_v * shared_gates[1].unsqueeze(-1)
+        adjusted_c_a = c_a * shared_gates[2].unsqueeze(-1)
+
+        adjusted_s_l_summary = adjusted_s_l.mean(dim=-1)
+        adjusted_s_v_summary = adjusted_s_v.mean(dim=-1)
+        adjusted_s_a_summary = adjusted_s_a.mean(dim=-1)
+        adjusted_c_l_summary = adjusted_c_l.mean(dim=-1)
+        adjusted_c_v_summary = adjusted_c_v.mean(dim=-1)
+        adjusted_c_a_summary = adjusted_c_a.mean(dim=-1)
+
+        shared_la = F.mse_loss(adjusted_c_l_summary, adjusted_c_a_summary, reduction='none').mean(dim=-1, keepdim=True)
+        shared_lv = F.mse_loss(adjusted_c_l_summary, adjusted_c_v_summary, reduction='none').mean(dim=-1, keepdim=True)
+        shared_av = F.mse_loss(adjusted_c_a_summary, adjusted_c_v_summary, reduction='none').mean(dim=-1, keepdim=True)
+        specific_la = torch.norm(adjusted_s_l_summary - adjusted_s_a_summary, dim=-1, keepdim=True)
+        specific_lv = torch.norm(adjusted_s_l_summary - adjusted_s_v_summary, dim=-1, keepdim=True)
+        specific_av = torch.norm(adjusted_s_a_summary - adjusted_s_v_summary, dim=-1, keepdim=True)
+        shared_consistency = (
+            support_la.detach() * shared_la
+            + support_lv.detach() * shared_lv
+            + support_av.detach() * shared_av
+        ) / 3.0
+        specific_separation = (
+            conflict_la.detach() * F.relu(self.separation_margin - specific_la)
+            + conflict_lv.detach() * F.relu(self.separation_margin - specific_lv)
+            + conflict_av.detach() * F.relu(self.separation_margin - specific_av)
+        ) / 3.0
+
+        stats = {
+            'early_conflict_la': conflict_la,
+            'early_conflict_lv': conflict_lv,
+            'early_conflict_av': conflict_av,
+            'early_conflict_target_la': target_la,
+            'early_conflict_target_lv': target_lv,
+            'early_conflict_target_av': target_av,
+            'early_shared_gate_l': shared_gates[0],
+            'early_shared_gate_v': shared_gates[1],
+            'early_shared_gate_a': shared_gates[2],
+            'early_specific_gate_l': specific_gates[0],
+            'early_specific_gate_v': specific_gates[1],
+            'early_specific_gate_a': specific_gates[2],
+            'early_enhance_gate_l': enhance_gates[0],
+            'early_enhance_gate_v': enhance_gates[1],
+            'early_enhance_gate_a': enhance_gates[2],
+            'early_evidence_weight_l': evidence_weights[:, 0:1],
+            'early_evidence_weight_v': evidence_weights[:, 1:2],
+            'early_evidence_weight_a': evidence_weights[:, 2:3],
+            'early_evidence_entropy': evidence_entropy,
+            'early_s_drift_l': self._feature_drift(adjusted_s_l, s_l),
+            'early_s_drift_v': self._feature_drift(adjusted_s_v, s_v),
+            'early_s_drift_a': self._feature_drift(adjusted_s_a, s_a),
+            'early_c_drift_l': self._feature_drift(adjusted_c_l, c_l),
+            'early_c_drift_v': self._feature_drift(adjusted_c_v, c_v),
+            'early_c_drift_a': self._feature_drift(adjusted_c_a, c_a),
+            'early_shared_consistency': shared_consistency,
+            'early_specific_separation': specific_separation,
+            'graph_support_la': support_la,
+            'graph_support_lv': support_lv,
+            'graph_support_av': support_av,
+            'graph_relation_l': relation_l,
+            'graph_relation_v': relation_v,
+            'graph_relation_a': relation_a,
+            'graph_text_audio_gate': text_audio_gate,
+            'graph_text_vision_gate': text_vision_gate,
+            'graph_text_nonverbal_gate': text_nonverbal_gate,
+            'graph_evidence_weights': evidence_weights,
+        }
+        return adjusted_s_l, adjusted_s_v, adjusted_s_a, adjusted_c_l, adjusted_c_v, adjusted_c_a, core_lfa_gates, stats
+
+
 class EvidenceConflictModule(nn.Module):
     """Model sample-level evidence conflict before final multimodal fusion."""
 
@@ -216,6 +639,7 @@ class EvidenceConflictModule(nn.Module):
         language_prior=0.2,
         reliability_temperature=1.0,
         route_temperature=1.0,
+        graph_route_scale=0.5,
     ):
         super().__init__()
         hidden_dim = hidden_dim or embed_dim
@@ -224,6 +648,7 @@ class EvidenceConflictModule(nn.Module):
         self.language_prior = language_prior
         self.reliability_temperature = reliability_temperature
         self.route_temperature = route_temperature
+        self.graph_route_scale = graph_route_scale
 
         pair_dim = embed_dim * 4 + 1
         mod_dim = embed_dim + 4
@@ -303,7 +728,7 @@ class EvidenceConflictModule(nn.Module):
         drift = torch.norm(adjusted - feature, dim=1) / (torch.norm(feature, dim=1) + 1e-8)
         return adjusted, reliability, drift
 
-    def _route_evidence(self, l_feature, v_feature, a_feature):
+    def _route_evidence(self, l_feature, v_feature, a_feature, graph_weights=None):
         scores = torch.cat(
             [
                 self.route_mlp[0](l_feature),
@@ -313,10 +738,12 @@ class EvidenceConflictModule(nn.Module):
             dim=-1,
         )
         language_bias = scores.new_tensor([self.language_prior, 0.0, 0.0]).view(1, 3)
+        if graph_weights is not None:
+            scores = scores + self.graph_route_scale * torch.log(graph_weights + 1e-8)
         temperature = max(self.route_temperature, 1e-6)
         return F.softmax((scores + language_bias) / temperature, dim=-1)
 
-    def forward(self, h_l, h_v, h_a, logit_l, logit_v, logit_a, logit_c):
+    def forward(self, h_l, h_v, h_a, logit_l, logit_v, logit_a, logit_c, graph_stats=None):
         diff_la = torch.abs(logit_l - logit_a)
         diff_lv = torch.abs(logit_l - logit_v)
         diff_av = torch.abs(logit_a - logit_v)
@@ -337,7 +764,10 @@ class EvidenceConflictModule(nn.Module):
         normalized_diff_lv = torch.clamp(diff_lv / 3.0, 0.0, 1.0)
         normalized_diff_av = torch.clamp(diff_av / 3.0, 0.0, 1.0)
 
-        evidence_weights = self._route_evidence(l_feature, v_feature, a_feature)
+        graph_weights = None
+        if graph_stats is not None:
+            graph_weights = graph_stats.get('graph_evidence_weights', None)
+        evidence_weights = self._route_evidence(l_feature, v_feature, a_feature, graph_weights=graph_weights)
         evidence_h = (
             evidence_weights[:, 0:1] * adjusted_l
             + evidence_weights[:, 1:2] * adjusted_v
@@ -403,6 +833,10 @@ class EvidenceConflictModule(nn.Module):
             'evidence_entropy': evidence_entropy,
             'evidence_drift': evidence_drift,
         }
+        if graph_weights is not None:
+            stats['graph_route_prior_l'] = graph_weights[:, 0:1]
+            stats['graph_route_prior_v'] = graph_weights[:, 1:2]
+            stats['graph_route_prior_a'] = graph_weights[:, 2:3]
         return adjusted_l, adjusted_v, adjusted_a, evidence_h, conflict_summary, stats
 
 
@@ -440,6 +874,8 @@ class DLF(nn.Module):
         combined_dim_low = self.d_a
         combined_dim_high = self.d_a
         self.use_evidence_conflict = getattr(args, 'use_evidence_conflict', False)
+        self.use_evidence_aware_flow = getattr(args, 'use_evidence_aware_flow', False)
+        self.use_text_prior_evidence_graph = getattr(args, 'use_text_prior_evidence_graph', False)
         self.conflict_summary_dim = getattr(args, 'conflict_summary_dim', self.d_l)
         combined_dim = (self.d_l + self.d_a + self.d_v ) + self.d_l * 3
         if self.use_evidence_conflict:
@@ -542,6 +978,29 @@ class DLF(nn.Module):
                 text_alpha=getattr(args, 'clfa_text_alpha', 0.5),
                 nonverbal_alpha=getattr(args, 'clfa_nonverbal_alpha', 0.8),
             )
+        if self.use_evidence_aware_flow:
+            if self.use_text_prior_evidence_graph:
+                self.evidence_aware_flow = TextPriorEvidenceGraphModule(
+                    embed_dim=self.d_l,
+                    hidden_dim=getattr(args, 'eaf_hidden_dim', self.d_l),
+                    dropout=getattr(args, 'eaf_dropout', 0.1),
+                    disentangle_gate_scale=getattr(args, 'eaf_disentangle_gate_scale', 0.12),
+                    enhance_gate_scale=getattr(args, 'eaf_enhance_gate_scale', 0.2),
+                    language_prior=getattr(args, 'eaf_language_prior', 0.35),
+                    nontext_edge_scale=getattr(args, 'eaf_nontext_edge_scale', 0.3),
+                    reliability_temperature=getattr(args, 'eaf_reliability_temperature', 0.8),
+                    separation_margin=getattr(args, 'eaf_separation_margin', 0.5),
+                )
+            else:
+                self.evidence_aware_flow = EvidenceAwareFlowModule(
+                    embed_dim=self.d_l,
+                    hidden_dim=getattr(args, 'eaf_hidden_dim', self.d_l),
+                    dropout=getattr(args, 'eaf_dropout', 0.1),
+                    disentangle_gate_scale=getattr(args, 'eaf_disentangle_gate_scale', 0.15),
+                    enhance_gate_scale=getattr(args, 'eaf_enhance_gate_scale', 0.25),
+                    language_prior=getattr(args, 'eaf_language_prior', 0.2),
+                    separation_margin=getattr(args, 'eaf_separation_margin', 0.5),
+                )
         if self.use_evidence_conflict:
             self.evidence_conflict = EvidenceConflictModule(
                 embed_dim=self.d_l,
@@ -553,6 +1012,7 @@ class DLF(nn.Module):
                 language_prior=getattr(args, 'conflict_language_prior', 0.2),
                 reliability_temperature=getattr(args, 'conflict_reliability_temperature', 1.0),
                 route_temperature=getattr(args, 'conflict_route_temperature', 1.0),
+                graph_route_scale=getattr(args, 'conflict_graph_route_scale', 0.5),
             )
             self.out_layer_evidence = nn.Linear(self.d_l, output_dim)
         
@@ -616,6 +1076,20 @@ class DLF(nn.Module):
         c_l = c_l.permute(1, 2, 0)
         c_v = c_v.permute(1, 2, 0)
         c_a = c_a.permute(1, 2, 0)
+
+        early_evidence_stats = None
+        early_enhance_gates = None
+        if self.use_evidence_aware_flow:
+            (
+                s_l,
+                s_v,
+                s_a,
+                c_l,
+                c_v,
+                c_a,
+                early_enhance_gates,
+                early_evidence_stats,
+            ) = self.evidence_aware_flow(s_l, s_v, s_a, c_l, c_v, c_a)
 
         c_list = [c_l, c_v, c_a]
 
@@ -699,7 +1173,7 @@ class DLF(nn.Module):
                 last_h_a,
                 core_lfa_gates,
                 core_lfa_attentions,
-            ) = self.core_lfa_upgrade(s_l, s_v, s_a)
+            ) = self.core_lfa_upgrade(s_l, s_v, s_a, evidence_gates=early_enhance_gates)
         else:
             # LFA
             # L --> L
@@ -772,6 +1246,7 @@ class DLF(nn.Module):
                 logits_v_high,
                 logits_a_high,
                 logits_c,
+                graph_stats=early_evidence_stats,
             )
             logits_evidence = self.out_layer_evidence(evidence_h)
             last_hs = torch.cat([last_h_l, last_h_v, last_h_a, c_fusion, evidence_h, conflict_summary], dim=1)
@@ -814,6 +1289,8 @@ class DLF(nn.Module):
         if core_lfa_gates is not None:
             res['core_lfa_gates'] = core_lfa_gates
             res['core_lfa_attentions'] = core_lfa_attentions
+        if early_evidence_stats is not None:
+            res['early_evidence_stats'] = early_evidence_stats
         if conflict_stats is not None:
             res['conflict_stats'] = conflict_stats
         return res

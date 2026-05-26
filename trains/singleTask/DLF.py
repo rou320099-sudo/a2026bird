@@ -172,6 +172,9 @@ class DLF():
             'evidence': getattr(self.args, 'loss_evidence_weight', 0.1),
             'route_entropy': getattr(self.args, 'loss_route_entropy_weight', 0.003),
             'polarity': getattr(self.args, 'loss_polarity_weight', 0.03),
+            'early_conflict': getattr(self.args, 'loss_early_conflict_weight', 0.01),
+            'early_disentangle': getattr(self.args, 'loss_early_disentangle_weight', 0.005),
+            'graph_reliability': getattr(self.args, 'loss_graph_reliability_weight', 0.02),
         }
 
     def _polarity_loss(self, pred, labels):
@@ -192,12 +195,25 @@ class DLF():
             'a': getattr(self.args, 'loss_task_a_hetero_weight', 1.0),
         }
 
+    def _validation_composite_score(self, results):
+        return (
+            getattr(self.args, 'checkpoint_acc7_weight', 0.25) * results.get('Acc_7', 0.0)
+            + getattr(self.args, 'checkpoint_acc5_weight', 0.15) * results.get('Acc_5', 0.0)
+            + getattr(self.args, 'checkpoint_acc2_weight', 0.25) * results.get('Acc_2', 0.0)
+            + getattr(self.args, 'checkpoint_f1_weight', 0.25) * results.get('F1_score', 0.0)
+            + getattr(self.args, 'checkpoint_corr_weight', 0.10) * results.get('Corr', 0.0)
+            - getattr(self.args, 'checkpoint_mae_weight', 0.10) * results.get('MAE', 0.0)
+            - getattr(self.args, 'checkpoint_loss_weight', 0.05) * results.get('Loss', 0.0)
+        )
+
     def _log_model_switches(self, model):
         logger.info(
-            "F11 switches: use_token_alignment=%s, use_core_lfa_upgrade=%s, use_evidence_conflict=%s",
+            "F switches: use_token_alignment=%s, use_core_lfa_upgrade=%s, "
+            "use_evidence_conflict=%s, use_text_prior_evidence_graph=%s",
             getattr(model, 'use_token_alignment', None),
             getattr(model, 'use_core_lfa_upgrade', None),
             getattr(model, 'use_evidence_conflict', None),
+            getattr(model, 'use_text_prior_evidence_graph', None),
         )
     def do_train(self, model, dataloader, return_epoch_results=False):
 
@@ -223,6 +239,11 @@ class DLF():
             }
         min_or_max = 'min' if self.args.KeyEval in ['Loss'] else 'max'
         best_valid = 1e8 if min_or_max == 'min' else 0
+        best_loss, best_loss_epoch = 1e8, 0
+        best_composite, best_composite_epoch = -1e8, 0
+        checkpoint_strategy = getattr(self.args, 'checkpoint_strategy', 'loss')
+        loss_checkpoint_path = getattr(self.args, 'model_save_path_loss', self.args['model_save_path'])
+        composite_checkpoint_path = getattr(self.args, 'model_save_path_composite', self.args['model_save_path'])
         # 早停最小改善阈值：改善幅度小于此值不算有效，防止微幅波动刷新计数器
         min_delta = getattr(self.args, 'early_stop_min_delta', 1e-4)
 
@@ -238,6 +259,12 @@ class DLF():
             self.criterion.__class__.__name__,
         )
         logger.info(
+            "Checkpoint strategy: strategy=%s, best_loss_path=%s, best_composite_path=%s",
+            checkpoint_strategy,
+            loss_checkpoint_path,
+            composite_checkpoint_path,
+        )
+        logger.info(
             "损失权重: recon=%s, specific=%s, sim=%s, orth=%s",
             loss_weights['recon'],
             loss_weights['specific'],
@@ -245,12 +272,16 @@ class DLF():
             loss_weights['orth'],
         )
         logger.info(
-            "Evidence conflict weights: conflict=%s, reliability=%s, evidence=%s, route_entropy=%s, polarity=%s",
+            "Evidence conflict weights: conflict=%s, reliability=%s, evidence=%s, "
+            "route_entropy=%s, polarity=%s, early_conflict=%s, early_disentangle=%s, graph_reliability=%s",
             loss_weights['conflict'],
             loss_weights['reliability'],
             loss_weights['evidence'],
             loss_weights['route_entropy'],
             loss_weights['polarity'],
+            loss_weights['early_conflict'],
+            loss_weights['early_disentangle'],
+            loss_weights['graph_reliability'],
         )
         logger.info(
             "Task loss weights: all=%s, c=%s, l_hetero=%s, v_hetero=%s, a_hetero=%s",
@@ -358,10 +389,104 @@ class DLF():
                     loss_reliability = torch.tensor(0.0, device=self.args.device)
                     loss_evidence = torch.tensor(0.0, device=self.args.device)
                     loss_route_entropy = torch.tensor(0.0, device=self.args.device)
+                    loss_early_conflict = torch.tensor(0.0, device=self.args.device)
+                    loss_early_disentangle = torch.tensor(0.0, device=self.args.device)
+                    loss_graph_reliability = torch.tensor(0.0, device=self.args.device)
                     loss_polarity = self._polarity_loss(output['output_logit'], labels)
                     if output.get('logits_evidence') is not None:
                         loss_evidence = self.criterion(output['logits_evidence'], labels)
                         loss_polarity = loss_polarity + self._polarity_loss(output['logits_evidence'], labels)
+                    early_stats = output.get('early_evidence_stats', None)
+                    if early_stats is not None:
+                        loss_early_conflict = (
+                            F.mse_loss(early_stats['early_conflict_la'], early_stats['early_conflict_target_la'])
+                            + F.mse_loss(early_stats['early_conflict_lv'], early_stats['early_conflict_target_lv'])
+                            + F.mse_loss(early_stats['early_conflict_av'], early_stats['early_conflict_target_av'])
+                        )
+                        if 'graph_support_la' in early_stats:
+                            loss_early_conflict = loss_early_conflict + (
+                                F.mse_loss(early_stats['graph_support_la'], 1.0 - early_stats['early_conflict_target_la'])
+                                + F.mse_loss(early_stats['graph_support_lv'], 1.0 - early_stats['early_conflict_target_lv'])
+                                + F.mse_loss(early_stats['graph_support_av'], 1.0 - early_stats['early_conflict_target_av'])
+                            )
+                        loss_early_disentangle = (
+                            early_stats['early_shared_consistency'].mean()
+                            + early_stats['early_specific_separation'].mean()
+                        )
+                        if 'graph_evidence_weights' in early_stats:
+                            graph_target_logits = -torch.cat(
+                                [
+                                    torch.abs(output['logits_l_hetero'] - labels),
+                                    torch.abs(output['logits_v_hetero'] - labels),
+                                    torch.abs(output['logits_a_hetero'] - labels),
+                                ],
+                                dim=-1,
+                            ) / max(getattr(self.args, 'graph_target_temperature', 0.8), 1e-6)
+                            graph_reliability_target = F.softmax(graph_target_logits, dim=-1).detach()
+                            loss_graph_reliability = F.kl_div(
+                                torch.log(early_stats['graph_evidence_weights'] + 1e-8),
+                                graph_reliability_target,
+                                reduction='batchmean',
+                            )
+                        with torch.no_grad():
+                            for key in [
+                                'early_conflict_la',
+                                'early_conflict_lv',
+                                'early_conflict_av',
+                                'early_shared_gate_l',
+                                'early_shared_gate_v',
+                                'early_shared_gate_a',
+                                'early_specific_gate_l',
+                                'early_specific_gate_v',
+                                'early_specific_gate_a',
+                                'early_enhance_gate_l',
+                                'early_enhance_gate_v',
+                                'early_enhance_gate_a',
+                                'early_evidence_weight_l',
+                                'early_evidence_weight_v',
+                                'early_evidence_weight_a',
+                                'early_evidence_entropy',
+                                'early_s_drift_l',
+                                'early_s_drift_v',
+                                'early_s_drift_a',
+                                'early_c_drift_l',
+                                'early_c_drift_v',
+                                'early_c_drift_a',
+                                'graph_support_la',
+                                'graph_support_lv',
+                                'graph_support_av',
+                                'graph_relation_l',
+                                'graph_relation_v',
+                                'graph_relation_a',
+                                'graph_text_audio_gate',
+                                'graph_text_vision_gate',
+                                'graph_text_nonverbal_gate',
+                            ]:
+                                if key not in early_stats:
+                                    continue
+                                values = early_stats[key].detach()
+                                mean_key = f'{key}_mean'
+                                std_key = f'{key}_std'
+                                conflict_metric_sums[mean_key] = (
+                                    conflict_metric_sums.get(mean_key, 0.0)
+                                    + values.mean().item()
+                                )
+                                conflict_metric_sums[std_key] = (
+                                    conflict_metric_sums.get(std_key, 0.0)
+                                    + values.std(unbiased=False).item()
+                                )
+                            conflict_metric_sums['early_conflict_loss'] = (
+                                conflict_metric_sums.get('early_conflict_loss', 0.0)
+                                + loss_early_conflict.detach().item()
+                            )
+                            conflict_metric_sums['early_disentangle_loss'] = (
+                                conflict_metric_sums.get('early_disentangle_loss', 0.0)
+                                + loss_early_disentangle.detach().item()
+                            )
+                            conflict_metric_sums['graph_reliability_loss'] = (
+                                conflict_metric_sums.get('graph_reliability_loss', 0.0)
+                                + loss_graph_reliability.detach().item()
+                            )
                     conflict_stats = output.get('conflict_stats', None)
                     if conflict_stats is not None:
                         loss_conflict = (
@@ -394,7 +519,12 @@ class DLF():
                                 'reliability_target_a',
                                 'evidence_entropy',
                                 'evidence_drift',
+                                'graph_route_prior_l',
+                                'graph_route_prior_v',
+                                'graph_route_prior_a',
                             ]:
+                                if key not in conflict_stats:
+                                    continue
                                 values = conflict_stats[key].detach()
                                 mean_key = f'{key}_mean'
                                 std_key = f'{key}_std'
@@ -441,6 +571,9 @@ class DLF():
                         + loss_weights['evidence'] * loss_evidence
                         + loss_weights['route_entropy'] * loss_route_entropy
                         + loss_weights['polarity'] * loss_polarity
+                        + loss_weights['early_conflict'] * loss_early_conflict
+                        + loss_weights['early_disentangle'] * loss_early_disentangle
+                        + loss_weights['graph_reliability'] * loss_graph_reliability
                     )
                 
                     combined_loss.backward()
@@ -495,15 +628,32 @@ class DLF():
             # save best model (使用EMA权重)
             isBetter = cur_valid <= (best_valid - min_delta) if min_or_max == 'min' else cur_valid >= (best_valid + min_delta)
             if isBetter:
-                best_valid, best_epoch = cur_valid, epochs
+                best_valid = cur_valid
+                if checkpoint_strategy != 'composite':
+                    best_epoch = epochs
                 # 直接保存正常权重，避免EMA衰减过高导致随机初始化权重污染
-                torch.save(model[0].state_dict(), self.args['model_save_path'])
+                torch.save(model[0].state_dict(), loss_checkpoint_path)
                 logger.info(
                     "BEST checkpoint updated: epoch=%s, %s=%s, path=%s, test=%s",
                     best_epoch,
                     self.args.KeyEval,
                     round(best_valid, 4),
-                    self.args['model_save_path'],
+                    loss_checkpoint_path,
+                    dict_to_str(test_results),
+                )
+            composite_score = self._validation_composite_score(val_results)
+            is_best_composite = composite_score >= (best_composite + min_delta)
+            if is_best_composite:
+                best_composite, best_composite_epoch = composite_score, epochs
+                torch.save(model[0].state_dict(), composite_checkpoint_path)
+                if checkpoint_strategy == 'composite':
+                    best_epoch = best_composite_epoch
+                logger.info(
+                    "BEST-COMPOSITE checkpoint updated: epoch=%s, val_composite=%s, path=%s, val=%s, test=%s",
+                    best_composite_epoch,
+                    round(best_composite, 4),
+                    composite_checkpoint_path,
+                    dict_to_str(val_results),
                     dict_to_str(test_results),
                 )
 
