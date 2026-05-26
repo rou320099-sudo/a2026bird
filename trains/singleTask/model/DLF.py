@@ -530,6 +530,9 @@ class TextPriorEvidenceGraphModule(nn.Module):
             dim=-1,
         )
         evidence_entropy = -(evidence_weights * torch.log(evidence_weights + 1e-8)).sum(dim=-1)
+        edge_supports = torch.cat([support_la, support_lv, support_av], dim=-1)
+        edge_conflicts = torch.cat([conflict_la, conflict_lv, conflict_av], dim=-1)
+        edge_diversity = edge_supports.std(dim=-1, unbiased=False)
 
         shared_gates, specific_gates, enhance_gates = [], [], []
         for index, graph_node in enumerate(graph_nodes):
@@ -614,6 +617,9 @@ class TextPriorEvidenceGraphModule(nn.Module):
             'graph_support_la': support_la,
             'graph_support_lv': support_lv,
             'graph_support_av': support_av,
+            'graph_conflict_la': conflict_la,
+            'graph_conflict_lv': conflict_lv,
+            'graph_conflict_av': conflict_av,
             'graph_relation_l': relation_l,
             'graph_relation_v': relation_v,
             'graph_relation_a': relation_a,
@@ -621,6 +627,9 @@ class TextPriorEvidenceGraphModule(nn.Module):
             'graph_text_vision_gate': text_vision_gate,
             'graph_text_nonverbal_gate': text_nonverbal_gate,
             'graph_evidence_weights': evidence_weights,
+            'graph_edge_supports': edge_supports,
+            'graph_edge_conflicts': edge_conflicts,
+            'graph_edge_diversity': edge_diversity,
         }
         return adjusted_s_l, adjusted_s_v, adjusted_s_a, adjusted_c_l, adjusted_c_v, adjusted_c_a, core_lfa_gates, stats
 

@@ -175,6 +175,9 @@ class DLF():
             'early_conflict': getattr(self.args, 'loss_early_conflict_weight', 0.01),
             'early_disentangle': getattr(self.args, 'loss_early_disentangle_weight', 0.005),
             'graph_reliability': getattr(self.args, 'loss_graph_reliability_weight', 0.02),
+            'edge_reliability': getattr(self.args, 'loss_edge_reliability_weight', 0.0),
+            'edge_polarity': getattr(self.args, 'loss_edge_polarity_weight', 0.0),
+            'edge_diversity': getattr(self.args, 'loss_edge_diversity_weight', 0.0),
         }
 
     def _polarity_loss(self, pred, labels):
@@ -273,7 +276,8 @@ class DLF():
         )
         logger.info(
             "Evidence conflict weights: conflict=%s, reliability=%s, evidence=%s, "
-            "route_entropy=%s, polarity=%s, early_conflict=%s, early_disentangle=%s, graph_reliability=%s",
+            "route_entropy=%s, polarity=%s, early_conflict=%s, early_disentangle=%s, "
+            "graph_reliability=%s, edge_reliability=%s, edge_polarity=%s, edge_diversity=%s",
             loss_weights['conflict'],
             loss_weights['reliability'],
             loss_weights['evidence'],
@@ -282,6 +286,9 @@ class DLF():
             loss_weights['early_conflict'],
             loss_weights['early_disentangle'],
             loss_weights['graph_reliability'],
+            loss_weights['edge_reliability'],
+            loss_weights['edge_polarity'],
+            loss_weights['edge_diversity'],
         )
         logger.info(
             "Task loss weights: all=%s, c=%s, l_hetero=%s, v_hetero=%s, a_hetero=%s",
@@ -392,6 +399,9 @@ class DLF():
                     loss_early_conflict = torch.tensor(0.0, device=self.args.device)
                     loss_early_disentangle = torch.tensor(0.0, device=self.args.device)
                     loss_graph_reliability = torch.tensor(0.0, device=self.args.device)
+                    loss_edge_reliability = torch.tensor(0.0, device=self.args.device)
+                    loss_edge_polarity = torch.tensor(0.0, device=self.args.device)
+                    loss_edge_diversity = torch.tensor(0.0, device=self.args.device)
                     loss_polarity = self._polarity_loss(output['output_logit'], labels)
                     if output.get('logits_evidence') is not None:
                         loss_evidence = self.criterion(output['logits_evidence'], labels)
@@ -414,20 +424,62 @@ class DLF():
                             + early_stats['early_specific_separation'].mean()
                         )
                         if 'graph_evidence_weights' in early_stats:
-                            graph_target_logits = -torch.cat(
-                                [
-                                    torch.abs(output['logits_l_hetero'] - labels),
-                                    torch.abs(output['logits_v_hetero'] - labels),
-                                    torch.abs(output['logits_a_hetero'] - labels),
-                                ],
-                                dim=-1,
-                            ) / max(getattr(self.args, 'graph_target_temperature', 0.8), 1e-6)
+                            error_l = torch.abs(output['logits_l_hetero'] - labels)
+                            error_v = torch.abs(output['logits_v_hetero'] - labels)
+                            error_a = torch.abs(output['logits_a_hetero'] - labels)
+                            graph_target_logits = -torch.cat([error_l, error_v, error_a], dim=-1) / max(
+                                getattr(self.args, 'graph_target_temperature', 0.8),
+                                1e-6,
+                            )
                             graph_reliability_target = F.softmax(graph_target_logits, dim=-1).detach()
                             loss_graph_reliability = F.kl_div(
                                 torch.log(early_stats['graph_evidence_weights'] + 1e-8),
                                 graph_reliability_target,
                                 reduction='batchmean',
                             )
+                            if 'graph_edge_supports' in early_stats:
+                                edge_target_temperature = max(
+                                    getattr(self.args, 'edge_target_temperature', 1.0),
+                                    1e-6,
+                                )
+                                edge_target_la = torch.exp(-0.5 * (error_l + error_a) / edge_target_temperature)
+                                edge_target_lv = torch.exp(-0.5 * (error_l + error_v) / edge_target_temperature)
+                                edge_target_av = torch.exp(-0.5 * (error_a + error_v) / edge_target_temperature)
+                                edge_reliability_target = torch.cat(
+                                    [edge_target_la, edge_target_lv, edge_target_av],
+                                    dim=-1,
+                                ).detach()
+                                loss_edge_reliability = F.mse_loss(
+                                    early_stats['graph_edge_supports'],
+                                    edge_reliability_target,
+                                )
+
+                                polarity_temperature = max(
+                                    getattr(self.args, 'edge_polarity_temperature', 1.0),
+                                    1e-6,
+                                )
+                                prob_l = torch.sigmoid(output['logits_l_hetero'] / polarity_temperature)
+                                prob_v = torch.sigmoid(output['logits_v_hetero'] / polarity_temperature)
+                                prob_a = torch.sigmoid(output['logits_a_hetero'] / polarity_temperature)
+                                polarity_agree_la = (1.0 - torch.abs(prob_l - prob_a)).detach()
+                                polarity_agree_lv = (1.0 - torch.abs(prob_l - prob_v)).detach()
+                                polarity_agree_av = (1.0 - torch.abs(prob_a - prob_v)).detach()
+                                edge_polarity_target = torch.cat(
+                                    [polarity_agree_la, polarity_agree_lv, polarity_agree_av],
+                                    dim=-1,
+                                )
+                                loss_edge_polarity = (
+                                    F.mse_loss(early_stats['graph_edge_supports'], edge_polarity_target)
+                                    + F.mse_loss(
+                                        early_stats['graph_edge_conflicts'],
+                                        1.0 - edge_polarity_target,
+                                    )
+                                )
+
+                                edge_diversity_margin = getattr(self.args, 'edge_diversity_margin', 0.035)
+                                loss_edge_diversity = F.relu(
+                                    edge_diversity_margin - early_stats['graph_edge_diversity']
+                                ).mean()
                         with torch.no_grad():
                             for key in [
                                 'early_conflict_la',
@@ -455,12 +507,16 @@ class DLF():
                                 'graph_support_la',
                                 'graph_support_lv',
                                 'graph_support_av',
+                                'graph_conflict_la',
+                                'graph_conflict_lv',
+                                'graph_conflict_av',
                                 'graph_relation_l',
                                 'graph_relation_v',
                                 'graph_relation_a',
                                 'graph_text_audio_gate',
                                 'graph_text_vision_gate',
                                 'graph_text_nonverbal_gate',
+                                'graph_edge_diversity',
                             ]:
                                 if key not in early_stats:
                                     continue
@@ -487,6 +543,29 @@ class DLF():
                                 conflict_metric_sums.get('graph_reliability_loss', 0.0)
                                 + loss_graph_reliability.detach().item()
                             )
+                            conflict_metric_sums['edge_reliability_loss'] = (
+                                conflict_metric_sums.get('edge_reliability_loss', 0.0)
+                                + loss_edge_reliability.detach().item()
+                            )
+                            conflict_metric_sums['edge_polarity_loss'] = (
+                                conflict_metric_sums.get('edge_polarity_loss', 0.0)
+                                + loss_edge_polarity.detach().item()
+                            )
+                            conflict_metric_sums['edge_diversity_loss'] = (
+                                conflict_metric_sums.get('edge_diversity_loss', 0.0)
+                                + loss_edge_diversity.detach().item()
+                            )
+                            if 'graph_edge_supports' in early_stats and 'graph_evidence_weights' in early_stats:
+                                target_means = {
+                                    'edge_target_la_mean': edge_reliability_target[:, 0].mean().item(),
+                                    'edge_target_lv_mean': edge_reliability_target[:, 1].mean().item(),
+                                    'edge_target_av_mean': edge_reliability_target[:, 2].mean().item(),
+                                    'polarity_agree_la_mean': edge_polarity_target[:, 0].mean().item(),
+                                    'polarity_agree_lv_mean': edge_polarity_target[:, 1].mean().item(),
+                                    'polarity_agree_av_mean': edge_polarity_target[:, 2].mean().item(),
+                                }
+                                for key, value in target_means.items():
+                                    conflict_metric_sums[key] = conflict_metric_sums.get(key, 0.0) + value
                     conflict_stats = output.get('conflict_stats', None)
                     if conflict_stats is not None:
                         loss_conflict = (
@@ -574,6 +653,9 @@ class DLF():
                         + loss_weights['early_conflict'] * loss_early_conflict
                         + loss_weights['early_disentangle'] * loss_early_disentangle
                         + loss_weights['graph_reliability'] * loss_graph_reliability
+                        + loss_weights['edge_reliability'] * loss_edge_reliability
+                        + loss_weights['edge_polarity'] * loss_edge_polarity
+                        + loss_weights['edge_diversity'] * loss_edge_diversity
                     )
                 
                     combined_loss.backward()
@@ -634,8 +716,8 @@ class DLF():
                 # 直接保存正常权重，避免EMA衰减过高导致随机初始化权重污染
                 torch.save(model[0].state_dict(), loss_checkpoint_path)
                 logger.info(
-                    "BEST checkpoint updated: epoch=%s, %s=%s, path=%s, test=%s",
-                    best_epoch,
+                    "BEST-LOSS checkpoint updated: epoch=%s, %s=%s, path=%s, test=%s",
+                    epochs,
                     self.args.KeyEval,
                     round(best_valid, 4),
                     loss_checkpoint_path,
