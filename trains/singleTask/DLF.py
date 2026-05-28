@@ -198,6 +198,18 @@ class DLF():
             'a': getattr(self.args, 'loss_task_a_hetero_weight', 1.0),
         }
 
+    def _evidence_loss_scale(self, epoch):
+        warmup_epochs = getattr(self.args, 'evidence_loss_warmup_epochs', 0)
+        ramp_epochs = getattr(self.args, 'evidence_loss_ramp_epochs', 0)
+        start_scale = getattr(self.args, 'evidence_loss_start_scale', 1.0)
+        max_scale = getattr(self.args, 'evidence_loss_max_scale', 1.0)
+        if ramp_epochs <= 0:
+            return max_scale
+        if epoch <= warmup_epochs:
+            return start_scale
+        progress = min(1.0, (epoch - warmup_epochs) / max(1, ramp_epochs))
+        return start_scale + (max_scale - start_scale) * progress
+
     def _validation_composite_score(self, results):
         return (
             getattr(self.args, 'checkpoint_acc7_weight', 0.25) * results.get('Acc_7', 0.0)
@@ -299,6 +311,13 @@ class DLF():
             task_loss_weights['a'],
         )
         logger.info(
+            "Evidence loss ramp: warmup_epochs=%s, ramp_epochs=%s, start_scale=%s, max_scale=%s",
+            getattr(self.args, 'evidence_loss_warmup_epochs', 0),
+            getattr(self.args, 'evidence_loss_ramp_epochs', 0),
+            getattr(self.args, 'evidence_loss_start_scale', 1.0),
+            getattr(self.args, 'evidence_loss_max_scale', 1.0),
+        )
+        logger.info(
             "F10 core LFA upgrade: enabled=%s, heads=%s, hidden=%s, dropout=%s, "
             "text_alpha=%s, nonverbal_alpha=%s",
             getattr(self.args, 'use_core_lfa_upgrade', False),
@@ -311,6 +330,7 @@ class DLF():
         
         while True:
             epochs += 1
+            evidence_loss_scale = self._evidence_loss_scale(epochs)
             y_pred, y_true = [], []
             for mod in model:
                 mod.train()
@@ -485,15 +505,6 @@ class DLF():
                                 'early_conflict_la',
                                 'early_conflict_lv',
                                 'early_conflict_av',
-                                'early_shared_gate_l',
-                                'early_shared_gate_v',
-                                'early_shared_gate_a',
-                                'early_specific_gate_l',
-                                'early_specific_gate_v',
-                                'early_specific_gate_a',
-                                'early_enhance_gate_l',
-                                'early_enhance_gate_v',
-                                'early_enhance_gate_a',
                                 'early_evidence_weight_l',
                                 'early_evidence_weight_v',
                                 'early_evidence_weight_a',
@@ -504,32 +515,15 @@ class DLF():
                                 'early_c_drift_l',
                                 'early_c_drift_v',
                                 'early_c_drift_a',
-                                'graph_support_la',
-                                'graph_support_lv',
-                                'graph_support_av',
-                                'graph_conflict_la',
-                                'graph_conflict_lv',
-                                'graph_conflict_av',
-                                'graph_relation_l',
-                                'graph_relation_v',
-                                'graph_relation_a',
-                                'graph_text_audio_gate',
-                                'graph_text_vision_gate',
-                                'graph_text_nonverbal_gate',
                                 'graph_edge_diversity',
                             ]:
                                 if key not in early_stats:
                                     continue
                                 values = early_stats[key].detach()
                                 mean_key = f'{key}_mean'
-                                std_key = f'{key}_std'
                                 conflict_metric_sums[mean_key] = (
                                     conflict_metric_sums.get(mean_key, 0.0)
                                     + values.mean().item()
-                                )
-                                conflict_metric_sums[std_key] = (
-                                    conflict_metric_sums.get(std_key, 0.0)
-                                    + values.std(unbiased=False).item()
                                 )
                             conflict_metric_sums['early_conflict_loss'] = (
                                 conflict_metric_sums.get('early_conflict_loss', 0.0)
@@ -555,17 +549,6 @@ class DLF():
                                 conflict_metric_sums.get('edge_diversity_loss', 0.0)
                                 + loss_edge_diversity.detach().item()
                             )
-                            if 'graph_edge_supports' in early_stats and 'graph_evidence_weights' in early_stats:
-                                target_means = {
-                                    'edge_target_la_mean': edge_reliability_target[:, 0].mean().item(),
-                                    'edge_target_lv_mean': edge_reliability_target[:, 1].mean().item(),
-                                    'edge_target_av_mean': edge_reliability_target[:, 2].mean().item(),
-                                    'polarity_agree_la_mean': edge_polarity_target[:, 0].mean().item(),
-                                    'polarity_agree_lv_mean': edge_polarity_target[:, 1].mean().item(),
-                                    'polarity_agree_av_mean': edge_polarity_target[:, 2].mean().item(),
-                                }
-                                for key, value in target_means.items():
-                                    conflict_metric_sums[key] = conflict_metric_sums.get(key, 0.0) + value
                     conflict_stats = output.get('conflict_stats', None)
                     if conflict_stats is not None:
                         loss_conflict = (
@@ -584,36 +567,22 @@ class DLF():
                                 'conflict_la',
                                 'conflict_lv',
                                 'conflict_av',
-                                'reliability_l',
-                                'reliability_v',
-                                'reliability_a',
                                 'feature_drift_l',
                                 'feature_drift_v',
                                 'feature_drift_a',
                                 'evidence_weight_l',
                                 'evidence_weight_v',
                                 'evidence_weight_a',
-                                'reliability_target_l',
-                                'reliability_target_v',
-                                'reliability_target_a',
                                 'evidence_entropy',
                                 'evidence_drift',
-                                'graph_route_prior_l',
-                                'graph_route_prior_v',
-                                'graph_route_prior_a',
                             ]:
                                 if key not in conflict_stats:
                                     continue
                                 values = conflict_stats[key].detach()
                                 mean_key = f'{key}_mean'
-                                std_key = f'{key}_std'
                                 conflict_metric_sums[mean_key] = (
                                     conflict_metric_sums.get(mean_key, 0.0)
                                     + values.mean().item()
-                                )
-                                conflict_metric_sums[std_key] = (
-                                    conflict_metric_sums.get(std_key, 0.0)
-                                    + values.std(unbiased=False).item()
                                 )
                             conflict_metric_sums['conflict_loss'] = (
                                 conflict_metric_sums.get('conflict_loss', 0.0)
@@ -645,17 +614,17 @@ class DLF():
                         + loss_weights['specific'] * loss_s_sr
                         + loss_weights['sim'] * loss_sim
                         + loss_weights['orth'] * loss_ort
-                        + loss_weights['conflict'] * loss_conflict
-                        + loss_weights['reliability'] * loss_reliability
-                        + loss_weights['evidence'] * loss_evidence
-                        + loss_weights['route_entropy'] * loss_route_entropy
-                        + loss_weights['polarity'] * loss_polarity
-                        + loss_weights['early_conflict'] * loss_early_conflict
-                        + loss_weights['early_disentangle'] * loss_early_disentangle
-                        + loss_weights['graph_reliability'] * loss_graph_reliability
-                        + loss_weights['edge_reliability'] * loss_edge_reliability
-                        + loss_weights['edge_polarity'] * loss_edge_polarity
-                        + loss_weights['edge_diversity'] * loss_edge_diversity
+                        + evidence_loss_scale * loss_weights['conflict'] * loss_conflict
+                        + evidence_loss_scale * loss_weights['reliability'] * loss_reliability
+                        + evidence_loss_scale * loss_weights['evidence'] * loss_evidence
+                        + evidence_loss_scale * loss_weights['route_entropy'] * loss_route_entropy
+                        + evidence_loss_scale * loss_weights['polarity'] * loss_polarity
+                        + evidence_loss_scale * loss_weights['early_conflict'] * loss_early_conflict
+                        + evidence_loss_scale * loss_weights['early_disentangle'] * loss_early_disentangle
+                        + evidence_loss_scale * loss_weights['graph_reliability'] * loss_graph_reliability
+                        + evidence_loss_scale * loss_weights['edge_reliability'] * loss_edge_reliability
+                        + evidence_loss_scale * loss_weights['edge_polarity'] * loss_edge_polarity
+                        + evidence_loss_scale * loss_weights['edge_diversity'] * loss_edge_diversity
                     )
                 
                     combined_loss.backward()
@@ -690,6 +659,10 @@ class DLF():
                 f"{dict_to_str(train_results)}"
             )
             if conflict_metric_count:
+                conflict_metric_sums['evidence_loss_scale'] = (
+                    conflict_metric_sums.get('evidence_loss_scale', 0.0)
+                    + evidence_loss_scale * conflict_metric_count
+                )
                 averaged_conflict_metrics = {
                     key: round(value / conflict_metric_count, 4)
                     for key, value in conflict_metric_sums.items()
